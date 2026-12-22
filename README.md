@@ -1,6 +1,6 @@
 # Mirage v1.0.0
 
-**[Русский](#русский)** · **[English](#english)**
+**[Русский](#русский)** · **[English](#english)** · **[中文](#中文)** · **[Español](#español)**
 
 Нативный десктопный Telegram-клиент на **Rust** (`grammers` MTProto Layer 233, `SQLite` FTS5, `RNNoise`) и **Tauri v2** (React + Liquid Glass UI).  
 Native Telegram desktop client built with **Rust** (`grammers` MTProto Layer 233, `SQLite` FTS5, `RNNoise`) and **Tauri v2** (React + Liquid Glass UI).
@@ -109,3 +109,37 @@ python tools/build_release.py
 
 ## License
 Distributed under the [MIT License](LICENSE).
+
+---
+
+## 中文
+
+基于 **Rust**（`grammers` MTProto Layer 233、`SQLite` FTS5、`RNNoise`）与 **Tauri v2**（React + Liquid Glass UI）构建的原生 Telegram 桌面客户端。
+
+### 核心特性
+- **高帧率与低内存占用：** 虚拟化聊天列表与礼物网格，Canvas 渲染 `.tgs` Lottie 贴纸，最小化到系统托盘时自动休眠 WebView2，非阻塞 SQLite FTS5 即时全文搜索。
+- **幽灵模式 (Ghost Mode) 与防撤回 (Anti-Delete)：** 隐藏在线状态、输入状态、消息/语音/圆形视频已读回执与动态浏览记录；本地 SQLite 自动保存已删除消息与编辑历史。
+- **隐私与安全：** 本地密码锁（`v2$` 加盐哈希 + 防暴力破解）、通过 **Windows DPAPI** 本地加密 API 凭据、零遥测、无第三方服务器。
+- **完整 Telegram 体验：** 支持二维码/手机号 + 2FA 登录、语音通话、带 **RNNoise** 降噪的 OGG/Opus 语音消息、圆形视频、语音转文字、星标礼物、翻译与本地 HTML/JSON 聊天导出。
+
+### 快速开始（Windows x64）
+1. 前往 [**GitHub Releases**](https://github.com/absolutso2new-collab/mirage/releases/latest) 下载 **`Mirage_Setup_1.0.0.exe`**（安装版，无需管理员权限）或 **`Mirage_Portable.zip`**（便携版）。
+2. 访问 [my.telegram.org](https://my.telegram.org) → **API development tools**，获取属于你自己的 `api_id` 和 `api_hash`（BYOK 模式，客户端不内置任何密钥或会话）。
+3. 首次启动 Mirage 时填入 `api_id`、`api_hash`（可选 SOCKS5/HTTP 代理），随后通过**二维码**或**手机号 + 验证码 + 2FA** 登录即可。
+
+---
+
+## Español
+
+Cliente nativo de Telegram para escritorio desarrollado en **Rust** (`grammers` MTProto Layer 233, `SQLite` FTS5, `RNNoise`) y **Tauri v2** (React + Liquid Glass UI).
+
+### Características principales
+- **Alto FPS y bajo consumo de RAM:** listas virtualizadas de chats y regalos, renderizado de stickers `.tgs` Lottie en Canvas, suspensión automática de WebView2 al minimizar a la bandeja y búsqueda instantánea con SQLite FTS5.
+- **Modo Fantasma (Ghost Mode) y Anti-Delete:** oculta el estado en línea, escribiendo, confirmaciones de lectura (mensajes, notas de voz y videomensajes) y vistas de historias; guarda mensajes eliminados e historial de ediciones localmente en SQLite.
+- **Privacidad y seguridad:** código de bloqueo local (`v2$` con salt), cifrado local de credenciales con **Windows DPAPI** y cero telemetría.
+- **Paridad con Telegram:** inicio de sesión por QR o teléfono + 2FA, llamadas, notas de voz OGG/Opus con supresión de ruido **RNNoise**, videomensajes circulares, transcripción de voz, regalos (Star Gifts), traductor y exportación local a HTML/JSON.
+
+### Inicio rápido (Windows x64)
+1. Descarga **`Mirage_Setup_1.0.0.exe`** (instalador sin permisos de administrador) o **`Mirage_Portable.zip`** (versión portátil) desde [**GitHub Releases**](https://github.com/absolutso2new-collab/mirage/releases/latest).
+2. Obtén tu propio `api_id` y `api_hash` en [my.telegram.org](https://my.telegram.org) → **API development tools** (modelo BYOK: Mirage no incluye claves ni sesiones precargadas).
+3. En el primer inicio, introduce tu `api_id`, `api_hash` (y proxy opcional) e inicia sesión con **código QR** o **teléfono + código + 2FA**.
