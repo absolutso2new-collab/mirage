@@ -1,0 +1,39 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Mirage",
+  "version": "1.0.0",
+  "identifier": "app.mirage.client",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://localhost:1420",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Mirage",
+        "width": 1220,
+        "height": 780,
+        "minWidth": 920,
+        "minHeight": 600,
+        "backgroundColor": "#000000",
+        "transparent": false,
+        "decorations": false,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: mirage-cache: http://mirage-cache.localhost https://mirage-cache.localhost http://127.0.0.1:*; media-src 'self' blob: mirage-cache: http://mirage-cache.localhost https://mirage-cache.localhost http://127.0.0.1:*; connect-src 'self' http://127.0.0.1:* mirage-cache: http://mirage-cache.localhost https://mirage-cache.localhost; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ]
+  }
+}

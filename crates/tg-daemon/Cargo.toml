@@ -1,0 +1,44 @@
+[package]
+name = "tg-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description.workspace = true
+
+[dependencies]
+tg-core = { path = "../tg-core" }
+tg-storage = { path = "../tg-storage" }
+tg-audio = { path = "../tg-audio" }
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+tokio.workspace = true
+dotenvy.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+grammers-client.workspace = true
+grammers-session.workspace = true
+grammers-tl-types.workspace = true
+num-bigint.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+getrandom.workspace = true
+aes.workspace = true
+ctr.workspace = true
+flate2.workspace = true
+jiff = "0.2"
+axum.workspace = true
+tower-http.workspace = true
+tokio-stream.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tray-icon.workspace = true
+windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

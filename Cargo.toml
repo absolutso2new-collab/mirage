@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tg-core",
+    "crates/tg-storage",
+    "crates/tg-daemon",
+    "crates/tg-audio",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+authors = ["Mirage Contributors"]
+description = "Mirage Telegram Desktop Client & Background Daemon"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "fs", "net", "process"] }
+dotenvy = "0.15"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+grammers-client = { version = "0.12", features = ["proxy", "fs"] }
+grammers-session = "0.12"
+grammers-tl-types = "0.12"
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+uuid = { version = "1", features = ["v4"] }
+tray-icon = "0.19"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+sha2 = "0.10"
+sha1 = "0.11"
+num-bigint = "0.5"
+getrandom = "0.2"
+nnnoiseless = "0.5.2"
+base64 = "0.22"
+aes = "0.8"
+ctr = "0.9"
+flate2 = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false
+strip = "symbols"
