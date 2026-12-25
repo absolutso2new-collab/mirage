@@ -444,8 +444,45 @@ impl AdvancedConfig {
                 }
                 if chat_id > 0 {
                     !self.mute_new_private_chats
-                } else if chat_id <= -1_000_000_000_000 {
-                    !self.mute_new_groups && !self.mute_new_channels
+                } else {
+                    !self.mute_new_groups
+                }
+            }
+        }
+    }
+
+    pub fn should_notify_message_for_type(
+        &self,
+        chat_id: i64,
+        chat_type: Option<crate::models::ChatType>,
+        sender_id: Option<i64>,
+        is_outgoing: bool,
+        self_user_id: Option<i64>,
+        chat: Option<&crate::models::ChatRecord>,
+    ) -> bool {
+        if chat.is_some() {
+            return self.should_notify_message(chat_id, chat, self_user_id, is_outgoing, sender_id);
+        }
+        if !self.notifications_enabled || is_outgoing {
+            return false;
+        }
+        if self_user_id.is_some_and(|me| me != 0 && (chat_id == me || sender_id == Some(me))) {
+            return false;
+        }
+        match self.normalized_notification_mode() {
+            "mute_all" => false,
+            "whitelist" => self.notification_whitelist_ids.contains(&chat_id),
+            _ => {
+                if self.notification_muted_ids.contains(&chat_id) {
+                    return false;
+                }
+                if self.notification_whitelist_ids.contains(&chat_id) {
+                    return true;
+                }
+                if let Some(ct) = chat_type {
+                    !self.should_mute_new_chat(ct)
+                } else if chat_id > 0 {
+                    !self.mute_new_private_chats
                 } else {
                     !self.mute_new_groups
                 }

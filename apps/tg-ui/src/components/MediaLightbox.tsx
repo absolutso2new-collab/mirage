@@ -111,10 +111,11 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({
 
   useEffect(() => {
     if (!currentIsVideo) return;
-    pauseOtherMediaElements(lightboxVideoRef.current);
+    const vid = lightboxVideoRef.current;
+    pauseOtherMediaElements(vid);
     window.dispatchEvent(new CustomEvent('mirage:media-focus', { detail: { active: true } }));
     return () => {
-      const v = lightboxVideoRef.current;
+      const v = vid || lightboxVideoRef.current;
       if (v) {
         try {
           v.pause();

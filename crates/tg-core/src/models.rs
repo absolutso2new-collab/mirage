@@ -325,6 +325,8 @@ pub struct ServiceActionRecord {
     #[serde(default)]
     pub call_id: Option<i64>,
     #[serde(default)]
+    pub call_id_str: Option<String>,
+    #[serde(default)]
     pub is_video: bool,
     #[serde(default)]
     pub is_missed: bool,
@@ -730,6 +732,8 @@ pub struct WallpaperItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct StarGiftRecord {
     pub id: i64,
+    #[serde(default)]
+    pub id_str: Option<String>,
     pub title: String,
     pub emoji: String,
     pub stars_cost: i64,
@@ -795,6 +799,8 @@ pub struct StarGiftRecord {
     pub msg_id: Option<i32>,
     #[serde(default)]
     pub saved_id: Option<i64>,
+    #[serde(default)]
+    pub saved_id_str: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

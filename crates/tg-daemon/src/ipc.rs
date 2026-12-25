@@ -156,6 +156,15 @@ pub struct SharedDaemonState {
     pub has_api_credentials_cached: AtomicBool,
     pub global_search_cache: Mutex<GlobalSearchCache>,
     pub active_search_abort: Mutex<Option<tokio::task::AbortHandle>>,
+    pub account_switch_lock: tokio::sync::Mutex<()>,
+    pub account_generation: std::sync::atomic::AtomicU64,
+    pub collector_cancel: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    pub connected_accounts: Mutex<HashSet<String>>,
+    pub active_calls: Arc<Mutex<crate::calls::ActiveCallRegistry>>,
+    pub reconnect_notify: Arc<tokio::sync::Notify>,
+    pub outbound_ready_notify: Arc<tokio::sync::Notify>,
+    pub allow_offline_mock_delivery: AtomicBool,
+    pub passcode_verify_lock: tokio::sync::Mutex<()>,
 }
 
 fn compute_media_roots_snapshot(vault: &tg_storage::Vault) -> (PathBuf, PathBuf, Vec<PathBuf>) {
@@ -229,6 +238,155 @@ impl SharedDaemonState {
             has_api_credentials_cached: AtomicBool::new(has_creds),
             global_search_cache: Mutex::new(GlobalSearchCache::default()),
             active_search_abort: Mutex::new(None),
+            account_switch_lock: tokio::sync::Mutex::new(()),
+            account_generation: std::sync::atomic::AtomicU64::new(1),
+            collector_cancel: Mutex::new(None),
+            connected_accounts: Mutex::new(HashSet::new()),
+            active_calls: Arc::new(Mutex::new(crate::calls::ActiveCallRegistry::default())),
+            reconnect_notify: Arc::new(tokio::sync::Notify::new()),
+            outbound_ready_notify: Arc::new(tokio::sync::Notify::new()),
+            allow_offline_mock_delivery: AtomicBool::new(cfg!(test)),
+            passcode_verify_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub fn current_account_generation(&self) -> u64 {
+        self.account_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn bump_account_generation(&self) -> u64 {
+        self.account_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn cancel_active_collector(&self) {
+        if let Some(tx) = self
+            .collector_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            let _ = tx.send(true);
+        }
+    }
+
+    pub async fn reset_account_scoped_state(&self) {
+        *self.auth_flow.lock().await = None;
+        self.auth_flow_active.store(false, Ordering::SeqCst);
+        if let Some(handle) = self
+            .active_search_abort
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+        {
+            let mut sc = self
+                .global_search_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            sc.entries.clear();
+            sc.flood_wait_until = None;
+        }
+        self.transcription_map
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.transcription_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.transcription_pollers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    pub async fn discard_active_calls_before_switch(&self) {
+        // Snapshot first WITHOUT clearing active_calls so mtproto's DiscardCall handler
+        // finds the call in the shared registry and actually invokes phone::DiscardCall!
+        let snapshot = {
+            let reg = self
+                .active_calls
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            reg.snapshot_all()
+        };
+        if snapshot.is_empty() {
+            self.has_active_calls.store(false, Ordering::SeqCst);
+            return;
+        }
+        let outbound_opt = self.clone_outbound();
+        for st in &snapshot {
+            if let Some(tx) = &outbound_opt {
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                let _ = tx
+                    .send(OutboundCommand::DiscardCall {
+                        call_id: st.call_id,
+                        duration_secs: 0,
+                        reason: Some("hangup".to_string()),
+                        is_video: st.is_video,
+                        reply: reply_tx,
+                    })
+                    .await;
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(1200), reply_rx).await;
+            }
+        }
+        {
+            let mut reg = self
+                .active_calls
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let _ = reg.drain_all();
+        }
+        self.has_active_calls.store(false, Ordering::SeqCst);
+        for st in snapshot {
+            let _ = self.events_tx.send(DaemonPushEvent::PhoneCallUpdated(
+                tg_core::ipc::CallSessionInfo {
+                    call_id_str: st.call_id.to_string(),
+                    access_hash_str: st.access_hash.to_string(),
+                    peer_id: st.peer_id,
+                    peer_title: st.peer_title.clone(),
+                    is_outgoing: st.is_outgoing,
+                    is_video: st.is_video,
+                    state: "discarded".to_string(),
+                    key_emojis: st.key_emojis.clone(),
+                    connections: Vec::new(),
+                    p2p_allowed: false,
+                    protocol_version: None,
+                    discard_reason: Some("account_switched".to_string()),
+                },
+            ));
+        }
+    }
+
+    pub async fn wait_for_outbound(
+        &self,
+        max_wait: std::time::Duration,
+    ) -> Option<tokio::sync::mpsc::Sender<OutboundCommand>> {
+        if let Some(tx) = self.clone_outbound() {
+            return Some(tx);
+        }
+        if self.allow_offline_mock_delivery.load(Ordering::Relaxed) {
+            return None;
+        }
+        let start_gen = self.current_account_generation();
+        self.reconnect_notify.notify_one();
+        self.auth_notify.notify_one();
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            if let Some(tx) = self.clone_outbound() {
+                return Some(tx);
+            }
+            if self.current_account_generation() != start_gen {
+                return None;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let rem = (deadline - now).min(std::time::Duration::from_millis(500));
+            let _ = tokio::time::timeout(rem, self.outbound_ready_notify.notified()).await;
         }
     }
 
@@ -380,6 +538,23 @@ fn is_allowed_host_header(host: &str) -> bool {
         || host_only == "::1"
 }
 
+fn is_allowed_origin_header(origin: &str) -> bool {
+    let o = origin.trim();
+    if o.is_empty() || o == "null" {
+        return false;
+    }
+    let allowed = [
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+        "tauri://localhost",
+        "http://localhost:1420",
+        "http://127.0.0.1:1420",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ];
+    allowed.iter().any(|a| o.eq_ignore_ascii_case(a))
+}
+
 fn is_query_token_allowed_path(path: &str) -> bool {
     path == "/api/events"
         || path == "/api/profile/avatar"
@@ -390,13 +565,13 @@ fn is_query_token_allowed_path(path: &str) -> bool {
         || path.starts_with("/api/lottie/")
         || path.starts_with("/api/avatars/")
         || path.starts_with("/api/peer-photos/")
-        || path.starts_with("/api/stories/")
+        || (path.starts_with("/api/stories/")
+            && (path.ends_with("/thumb") || path.ends_with("/full")))
         || path.starts_with("/api/wallpapers/")
         || path.starts_with("/api/music/")
         || (path.starts_with("/api/accounts/") && path.ends_with("/avatar"))
         || (path.starts_with("/api/chats/")
-            && (path.ends_with("/avatar")
-                || path.ends_with("/media")
+            && (path.ends_with("/media")
                 || path.ends_with("/thumb")
                 || path.contains("/photos/")))
 }
@@ -414,6 +589,14 @@ async fn auth_middleware(
     };
     if !is_allowed_host_header(host_str) {
         return Err(StatusCode::FORBIDDEN);
+    }
+    if let Some(origin_hdr) = req.headers().get(header::ORIGIN) {
+        let Ok(origin_str) = origin_hdr.to_str() else {
+            return Err(StatusCode::FORBIDDEN);
+        };
+        if !is_allowed_origin_header(origin_str) {
+            return Err(StatusCode::FORBIDDEN);
+        }
     }
 
     if req.uri().path() == "/health" {
@@ -2216,17 +2399,20 @@ const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 
 fn is_active_content_mime(mime: &str) -> bool {
     let base = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    matches!(
+    let safe_inline = matches!(
         base.as_str(),
-        "text/html"
-            | "application/xhtml+xml"
-            | "image/svg+xml"
-            | "text/javascript"
-            | "application/javascript"
-            | "application/x-javascript"
-            | "text/xml"
-            | "application/xml"
-    )
+        "image/jpeg"
+            | "image/jpg"
+            | "image/png"
+            | "image/webp"
+            | "image/gif"
+            | "video/mp4"
+            | "video/webm"
+            | "application/json"
+            | "application/x-tgsticker"
+            | "application/octet-stream"
+    ) || base.starts_with("audio/");
+    !safe_inline
 }
 
 async fn stream_file_with_range(
@@ -2418,6 +2604,9 @@ async fn serve_media_bytes_handler(
     AxPath(media_id): AxPath<i64>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
+    if state.is_locked.load(Ordering::SeqCst) {
+        return Err(StatusCode::LOCKED);
+    }
     let (_, _, allowed_roots) = state.media_roots_snapshot();
     let record = {
         let guard = state.lock_processor();
@@ -3550,15 +3739,32 @@ async fn events_handler(
     let rx = state.events_tx.subscribe();
     let sse_state = state.clone();
     let inner = BroadcastStream::new(rx).filter_map(move |msg| {
-        if sse_state.is_locked.load(Ordering::Relaxed) {
-            return None;
-        }
+        let locked = sse_state.is_locked.load(Ordering::Relaxed);
         match msg {
-            Ok(event) => match serde_json::to_string(&event) {
-                Ok(json) => Some(Ok(Event::default().data(json))),
-                Err(_) => None,
-            },
-            Err(_) => None,
+            Ok(event) => {
+                if locked
+                    && !matches!(
+                        event,
+                        DaemonPushEvent::AccountSwitched(_) | DaemonPushEvent::AuthStateChanged { .. }
+                    )
+                {
+                    return None;
+                }
+                match serde_json::to_string(&event) {
+                    Ok(json) => Some(Ok(Event::default().data(json))),
+                    Err(_) => None,
+                }
+            }
+            Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
+                if locked {
+                    return None;
+                }
+                tracing::warn!("SSE broadcast lagged by {n} events; notifying client to resync");
+                let ev = DaemonPushEvent::ResyncRequired { lagged: n };
+                serde_json::to_string(&ev)
+                    .ok()
+                    .map(|json| Ok(Event::default().data(json)))
+            }
         }
     });
     let stream = TrackedSseStream {
@@ -3604,6 +3810,27 @@ async fn activate_account_handler(
     if !crate::accounts::is_valid_account_id(&id) {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let _switch_guard = state.account_switch_lock.lock().await;
+
+    // Validate account exists BEFORE tearing down active calls / collector
+    {
+        let guard = state.lock_accounts();
+        if !guard.accounts.iter().any(|a| a.id == id) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+    }
+
+    // 1. Atomically discard any active call on the previous account BEFORE switching Vault/MTProto
+    state.discard_active_calls_before_switch().await;
+
+    // 2. Bump account epoch & cancel active MTProto collector BEFORE mutating Vault
+    state.bump_account_generation();
+    let old_outbound = state.lock_outbound().take();
+    if let Some(tx) = old_outbound {
+        let _ = tx.try_send(OutboundCommand::Reconnect);
+    }
+    state.cancel_active_collector();
+    state.reset_account_scoped_state().await;
 
     let slot = {
         let mut guard = state.lock_accounts();
@@ -3653,10 +3880,7 @@ async fn activate_account_handler(
         has_api_credentials: has_creds,
     });
     state.auth_notify.notify_waiters();
-
-    if let Some(tx) = state.clone_outbound() {
-        let _ = tx.send(OutboundCommand::Reconnect).await;
-    }
+    state.reconnect_notify.notify_waiters();
 
     Ok(Json(slot))
 }
@@ -3683,11 +3907,33 @@ async fn remove_account_handler(
     if !crate::accounts::is_valid_account_id(&id) {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let _switch_guard = state.account_switch_lock.lock().await;
+
+    // Validate removable BEFORE tearing down active calls / collector
+    let is_removing_active = {
+        let guard = state.lock_accounts();
+        if guard.accounts.len() <= 1 || !guard.accounts.iter().any(|a| a.id == id) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        guard.active_account().id == id
+    };
+
+    if is_removing_active {
+        state.discard_active_calls_before_switch().await;
+        state.bump_account_generation();
+        let old_outbound = state.lock_outbound().take();
+        if let Some(tx) = old_outbound {
+            let _ = tx.try_send(OutboundCommand::Reconnect);
+        }
+        state.cancel_active_collector();
+        state.reset_account_scoped_state().await;
+    }
+
     let (removed, switched_slot) = {
         let mut guard = state.lock_accounts();
         let prev_active_id = guard.active_account().id;
         let removed = guard
-            .remove_account(&id)
+            .remove_account_entry(&id)
             .map_err(|_| StatusCode::BAD_REQUEST)?;
         let next_active = guard.active_account();
         let switched = if removed && prev_active_id != next_active.id {
@@ -3698,49 +3944,59 @@ async fn remove_account_handler(
         };
         (removed, switched)
     };
+    state
+        .connected_accounts
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&id);
 
     if let Some((slot, db_path, media_root)) = switched_slot {
         let max_auto = {
             let guard = state.lock_processor();
             guard.max_auto_media_bytes()
         };
-        if let Ok(Ok(new_processor)) = tokio::task::spawn_blocking(move || -> anyhow::Result<EventProcessor> {
+        let new_processor = tokio::task::spawn_blocking(move || -> anyhow::Result<EventProcessor> {
             let vault = tg_storage::Vault::open(&db_path, &media_root)?;
             Ok(EventProcessor::new(vault, max_auto)?)
         })
         .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let new_is_locked = new_processor.settings().privacy.passcode_enabled;
+        let new_settings = new_processor.settings().clone();
         {
-            let new_is_locked = new_processor.settings().privacy.passcode_enabled;
-            let new_settings = new_processor.settings().clone();
-            {
-                let mut proc_guard = state.lock_processor();
-                state.refresh_media_roots_from_vault(new_processor.vault());
-                *proc_guard = new_processor;
-            }
-            state.is_locked.store(new_is_locked, Ordering::SeqCst);
-            state.session_unauthorized.store(false, Ordering::SeqCst);
-            state.telegram_connected.store(false, Ordering::SeqCst);
-            state.refresh_auth_flags();
-            state.notify_tray_settings(&new_settings);
-            let has_sess = state.has_authorized_session();
-            let has_creds = state.has_api_credentials_cached.load(Ordering::Relaxed);
-            let _ = state
-                .events_tx
-                .send(DaemonPushEvent::AccountSwitched(slot));
-            let _ = state.events_tx.send(DaemonPushEvent::AuthStateChanged {
-                needs_auth: !has_creds || !has_sess,
-                has_api_credentials: has_creds,
-            });
-            state.auth_notify.notify_waiters();
-            if let Some(tx) = state.clone_outbound() {
-                let _ = tx.send(OutboundCommand::Reconnect).await;
-            }
+            let mut proc_guard = state.lock_processor();
+            state.refresh_media_roots_from_vault(new_processor.vault());
+            *proc_guard = new_processor;
         }
+        state.is_locked.store(new_is_locked, Ordering::SeqCst);
+        state.session_unauthorized.store(false, Ordering::SeqCst);
+        state.telegram_connected.store(false, Ordering::SeqCst);
+        state.refresh_auth_flags();
+        state.notify_tray_settings(&new_settings);
+        let has_sess = state.has_authorized_session();
+        let has_creds = state.has_api_credentials_cached.load(Ordering::Relaxed);
+        let _ = state
+            .events_tx
+            .send(DaemonPushEvent::AccountSwitched(slot));
+        let _ = state.events_tx.send(DaemonPushEvent::AuthStateChanged {
+            needs_auth: !has_creds || !has_sess,
+            has_api_credentials: has_creds,
+        });
+        state.auth_notify.notify_waiters();
+        state.reconnect_notify.notify_waiters();
     } else if removed {
         state.refresh_auth_flags();
     }
 
     if removed {
+        let state_cl = state.clone();
+        let id_cl = id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let acc = state_cl.lock_accounts();
+            acc.cleanup_removed_account_dir(&id_cl);
+        })
+        .await;
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(StatusCode::NOT_FOUND)
@@ -3841,12 +4097,18 @@ async fn upsert_folder_handler(
     State(state): State<Arc<SharedDaemonState>>,
     Json(folder): Json<ChatFolderRecord>,
 ) -> Result<Json<ChatFolderRecord>, StatusCode> {
+    let is_premium = {
+        let acc = state.lock_accounts();
+        acc.active_account().is_premium
+    };
+    let max_folders: usize = if is_premium { 30 } else { 10 };
     {
         let guard = state.lock_processor();
-        guard
-            .vault()
-            .upsert_folder(&folder)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let existing = guard.vault().list_folders().unwrap_or_default();
+        let is_new = !existing.iter().any(|f| f.id == folder.id);
+        if is_new && existing.len() >= max_folders {
+            return Err(StatusCode::FORBIDDEN);
+        }
     }
 
     if let Some(tx) = state.clone_outbound() {
@@ -3859,8 +4121,31 @@ async fn upsert_folder_handler(
             .await
             .is_ok()
         {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(6), reply_rx).await;
+            match tokio::time::timeout(std::time::Duration::from_secs(10), reply_rx).await {
+                Ok(Ok(Ok(_))) => {}
+                Ok(Ok(Err(e))) => {
+                    let msg = e.to_string();
+                    if msg.contains("PREMIUM_ACCOUNT_REQUIRED") || msg.contains("FILTERS_TOO_MUCH") {
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                    if !state.allow_offline_mock_delivery.load(Ordering::Relaxed) {
+                        return Err(StatusCode::BAD_GATEWAY);
+                    }
+                }
+                _ if !state.allow_offline_mock_delivery.load(Ordering::Relaxed) => {
+                    return Err(StatusCode::GATEWAY_TIMEOUT);
+                }
+                _ => {}
+            }
         }
+    }
+
+    {
+        let guard = state.lock_processor();
+        guard
+            .vault()
+            .upsert_folder(&folder)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
 
     let all = {
@@ -4012,6 +4297,15 @@ async fn set_passcode_handler(
     State(state): State<Arc<SharedDaemonState>>,
     Json(req): Json<SetPasscodeRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    if req.current_passcode.as_deref().is_some_and(|s| s.len() > 256)
+        || req.new_passcode.as_deref().is_some_and(|s| s.len() > 256)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let _verify_guard = state
+        .passcode_verify_lock
+        .try_lock()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let now_inst = std::time::Instant::now();
     {
         let rl = state
@@ -4127,6 +4421,10 @@ async fn unlock_handler(
     if req.passcode.len() > 256 {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let _verify_guard = state
+        .passcode_verify_lock
+        .try_lock()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let now_inst = std::time::Instant::now();
     {
         let rl = state
@@ -4443,15 +4741,22 @@ async fn send_message_handler(
         return Err(StatusCode::LOCKED);
     }
 
-    let local_premium_enabled = {
-        let proc = state.lock_processor();
-        proc.settings().theme.local_telegram_premium
+    let is_premium = {
+        let acc = state.lock_accounts();
+        acc.active_account().is_premium
     };
+    let has_custom_emoji_req = req
+        .custom_emoji_ids
+        .as_ref()
+        .is_some_and(|ids| !ids.is_empty())
+        || req.text.contains("tg://emoji?id=");
+    if has_custom_emoji_req && !is_premium {
+        return Err(StatusCode::FORBIDDEN);
+    }
 
     let mut final_text = req.text.clone();
-    let mut used_local_premium_fallback = false;
-
-    if local_premium_enabled {
+    let used_local_premium_fallback = false;
+    if is_premium {
         if let Some(custom_ids) = &req.custom_emoji_ids {
             for doc_id in custom_ids {
                 let tag = format!("tg://emoji?id={doc_id}");
@@ -4463,19 +4768,16 @@ async fn send_message_handler(
                         final_text.push(' ');
                         final_text.push_str(&encoded);
                     }
-                    used_local_premium_fallback = true;
-                } else {
-                    used_local_premium_fallback = true;
                 }
             }
         }
-        if final_text.contains("tg://emoji?id=") {
-            used_local_premium_fallback = true;
-        }
     }
 
-    // Try sending over live outbound MTProto channel
-    let outbound_tx_opt = state.clone_outbound();
+    let allow_mock = state.allow_offline_mock_delivery.load(Ordering::Relaxed);
+    // Try sending over live outbound MTProto channel (wait up to 10s if VPN/reconnect is completing)
+    let outbound_tx_opt = state
+        .wait_for_outbound(std::time::Duration::from_secs(10))
+        .await;
     if let Some(tx) = outbound_tx_opt {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let cmd = OutboundCommand::SendText {
@@ -4485,16 +4787,39 @@ async fn send_message_handler(
             reply: reply_tx,
         };
         if tx.send(cmd).await.is_ok() {
-            if let Ok(Ok(Ok(msg_record))) =
-                tokio::time::timeout(std::time::Duration::from_secs(5), reply_rx).await
-            {
-                return Ok(Json(SendMessageResponse {
-                    message: msg_record,
-                    delivered_to_telegram: true,
-                    used_local_premium_fallback,
-                }));
+            match tokio::time::timeout(std::time::Duration::from_secs(20), reply_rx).await {
+                Ok(Ok(Ok(msg_record))) => {
+                    return Ok(Json(SendMessageResponse {
+                        message: msg_record,
+                        delivered_to_telegram: true,
+                        used_local_premium_fallback,
+                    }));
+                }
+                Ok(Ok(Err(e))) if !allow_mock => {
+                    let em = e.to_string();
+                    tracing::warn!("SendText failed for chat {chat_id}: {em}");
+                    if em.contains("FLOOD_WAIT") {
+                        return Err(StatusCode::TOO_MANY_REQUESTS);
+                    }
+                    if em.contains("PREMIUM_ACCOUNT_REQUIRED") || em.contains("CHAT_WRITE_FORBIDDEN") {
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+                Err(_) if !allow_mock => {
+                    tracing::warn!("SendText timed out after 20s for chat {chat_id}");
+                    return Err(StatusCode::GATEWAY_TIMEOUT);
+                }
+                Ok(Err(_)) if !allow_mock => {
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
+                _ => {}
             }
+        } else if !allow_mock {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
+    } else if !allow_mock {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
 
     // Fallback: local delivery into Vault
@@ -4859,7 +5184,10 @@ async fn send_voice_handler(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to save media: {e}")))?
     };
 
-    let outbound_tx_opt = state.clone_outbound();
+    let allow_mock = state.allow_offline_mock_delivery.load(Ordering::Relaxed);
+    let outbound_tx_opt = state
+        .wait_for_outbound(std::time::Duration::from_secs(10))
+        .await;
     if let Some(tx) = outbound_tx_opt {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let cmd = OutboundCommand::SendVoice {
@@ -4871,35 +5199,49 @@ async fn send_voice_handler(
             reply: reply_tx,
         };
         if tx.send(cmd).await.is_ok() {
-            if let Ok(Ok(Ok(sent_msg))) =
-                tokio::time::timeout(std::time::Duration::from_secs(10), reply_rx).await
-            {
-                let real_id = sent_record_id(&sent_msg, msg_id);
-                let final_media = {
-                    let guard = state.lock_processor();
-                    guard
-                        .vault()
-                        .register_existing_media(
-                            chat_id,
-                            real_id,
-                            tg_core::models::MediaKind::Voice,
-                            Path::new(&media_record.local_path),
-                            Some(&format!("voice_{real_id}.{ext}")),
-                            Some(mime_type),
-                            false,
-                            now,
-                            voice_bytes.len() as i64,
-                        )
-                        .unwrap_or(media_record)
-                };
-                let _ = state.events_tx.send(DaemonPushEvent::MediaSaved(final_media));
-                return Ok(Json(SendMessageResponse {
-                    message: sent_msg,
-                    delivered_to_telegram: true,
-                    used_local_premium_fallback: false,
-                }));
+            match tokio::time::timeout(std::time::Duration::from_secs(120), reply_rx).await {
+                Ok(Ok(Ok(sent_msg))) => {
+                    let real_id = sent_record_id(&sent_msg, msg_id);
+                    let final_media = {
+                        let guard = state.lock_processor();
+                        guard
+                            .vault()
+                            .register_existing_media(
+                                chat_id,
+                                real_id,
+                                tg_core::models::MediaKind::Voice,
+                                Path::new(&media_record.local_path),
+                                Some(&format!("voice_{real_id}.{ext}")),
+                                Some(mime_type),
+                                false,
+                                now,
+                                voice_bytes.len() as i64,
+                            )
+                            .unwrap_or(media_record)
+                    };
+                    let _ = state.events_tx.send(DaemonPushEvent::MediaSaved(final_media));
+                    return Ok(Json(SendMessageResponse {
+                        message: sent_msg,
+                        delivered_to_telegram: true,
+                        used_local_premium_fallback: false,
+                    }));
+                }
+                Ok(Ok(Err(e))) if !allow_mock => {
+                    return Err((StatusCode::BAD_GATEWAY, format!("Telegram voice send failed: {e}")));
+                }
+                Err(_) if !allow_mock => {
+                    return Err((StatusCode::GATEWAY_TIMEOUT, "Telegram voice send timed out".to_string()));
+                }
+                Ok(Err(_)) if !allow_mock => {
+                    return Err((StatusCode::SERVICE_UNAVAILABLE, "Telegram disconnected".to_string()));
+                }
+                _ => {}
             }
+        } else if !allow_mock {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "Telegram disconnected".to_string()));
         }
+    } else if !allow_mock {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "No connection to Telegram".to_string()));
     }
 
     let (active_user_id, active_name) = {
@@ -6406,7 +6748,17 @@ async fn upload_media_handler(
     Query(query): Query<UploadMediaQuery>,
     body: axum::body::Body,
 ) -> Result<Json<SendMessageResponse>, (StatusCode, String)> {
-    const MAX_UPLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    let is_premium = {
+        let acc = state.lock_accounts();
+        acc.active_account().is_premium
+    };
+    #[allow(non_snake_case)]
+    let MAX_UPLOAD_BYTES: u64 = if is_premium {
+        4 * 1024 * 1024 * 1024
+    } else {
+        2 * 1024 * 1024 * 1024
+    };
+    let start_epoch = state.current_account_generation();
     if state.is_locked.load(Ordering::SeqCst) {
         return Err((StatusCode::LOCKED, "Locked".to_string()));
     }
@@ -6572,7 +6924,17 @@ async fn upload_media_handler(
     };
     part_guard.0 = None;
 
-    if let Some(tx) = state.clone_outbound() {
+    if state.current_account_generation() != start_epoch {
+        return Err((StatusCode::CONFLICT, "Account switched during upload".to_string()));
+    }
+    let allow_mock = state.allow_offline_mock_delivery.load(Ordering::Relaxed);
+    if let Some(tx) = state
+        .wait_for_outbound(std::time::Duration::from_secs(10))
+        .await
+    {
+        if state.current_account_generation() != start_epoch {
+            return Err((StatusCode::CONFLICT, "Account switched during upload".to_string()));
+        }
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let cmd = OutboundCommand::SendMediaFile {
             chat_id,
@@ -6587,29 +6949,45 @@ async fn upload_media_handler(
         };
         let timeout_secs = ((written_bytes / (1024 * 1024)).max(1) * 4).clamp(120, 3600);
         if tx.send(cmd).await.is_ok() {
-            if let Ok(Ok(Ok(sent_msg))) =
-                tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), reply_rx).await
-            {
-                let real_id = sent_record_id(&sent_msg, msg_id);
-                let guard = state.lock_processor();
-                let _ = guard.vault().register_existing_media(
-                    chat_id,
-                    real_id,
-                    kind,
-                    Path::new(&media_record.local_path),
-                    Some(&file_name),
-                    Some(&mime_type),
-                    false,
-                    now,
-                    written_bytes as i64,
-                );
-                return Ok(Json(SendMessageResponse {
-                    message: sent_msg,
-                    delivered_to_telegram: true,
-                    used_local_premium_fallback: false,
-                }));
+            match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), reply_rx).await {
+                Ok(Ok(Ok(sent_msg))) => {
+                    let real_id = sent_record_id(&sent_msg, msg_id);
+                    if state.current_account_generation() == start_epoch {
+                        let guard = state.lock_processor();
+                        let _ = guard.vault().register_existing_media(
+                            chat_id,
+                            real_id,
+                            kind,
+                            Path::new(&media_record.local_path),
+                            Some(&file_name),
+                            Some(&mime_type),
+                            false,
+                            now,
+                            written_bytes as i64,
+                        );
+                    }
+                    return Ok(Json(SendMessageResponse {
+                        message: sent_msg,
+                        delivered_to_telegram: true,
+                        used_local_premium_fallback: false,
+                    }));
+                }
+                Ok(Ok(Err(e))) if !allow_mock => {
+                    return Err((StatusCode::BAD_GATEWAY, format!("Telegram upload failed: {e}")));
+                }
+                Err(_) if !allow_mock => {
+                    return Err((StatusCode::GATEWAY_TIMEOUT, "Telegram upload timed out".to_string()));
+                }
+                Ok(Err(_)) if !allow_mock => {
+                    return Err((StatusCode::SERVICE_UNAVAILABLE, "Telegram disconnected".to_string()));
+                }
+                _ => {}
             }
+        } else if !allow_mock {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "Telegram disconnected".to_string()));
         }
+    } else if !allow_mock {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "No connection to Telegram".to_string()));
     }
 
     msg_id = sent_record_id(
@@ -6673,7 +7051,11 @@ async fn send_document_handler(
         return Err(StatusCode::LOCKED);
     }
 
-    if let Some(tx) = state.clone_outbound() {
+    let allow_mock = state.allow_offline_mock_delivery.load(Ordering::Relaxed);
+    if let Some(tx) = state
+        .wait_for_outbound(std::time::Duration::from_secs(10))
+        .await
+    {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let cmd = OutboundCommand::SendDocument {
             chat_id,
@@ -6683,16 +7065,29 @@ async fn send_document_handler(
             reply: reply_tx,
         };
         if tx.send(cmd).await.is_ok() {
-            if let Ok(Ok(Ok(sent_msg))) =
-                tokio::time::timeout(std::time::Duration::from_secs(12), reply_rx).await
-            {
-                return Ok(Json(SendMessageResponse {
-                    message: sent_msg,
-                    delivered_to_telegram: true,
-                    used_local_premium_fallback: false,
-                }));
+            match tokio::time::timeout(std::time::Duration::from_secs(20), reply_rx).await {
+                Ok(Ok(Ok(sent_msg))) => {
+                    return Ok(Json(SendMessageResponse {
+                        message: sent_msg,
+                        delivered_to_telegram: true,
+                        used_local_premium_fallback: false,
+                    }));
+                }
+                Ok(Ok(Err(e))) if !allow_mock => {
+                    if e.to_string().contains("PREMIUM_ACCOUNT_REQUIRED") {
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+                Err(_) if !allow_mock => return Err(StatusCode::GATEWAY_TIMEOUT),
+                Ok(Err(_)) if !allow_mock => return Err(StatusCode::SERVICE_UNAVAILABLE),
+                _ => {}
             }
+        } else if !allow_mock {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
+    } else if !allow_mock {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
 
     let now = std::time::SystemTime::now()
@@ -6855,7 +7250,19 @@ async fn edit_message_handler(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    if let Some(tx) = state.clone_outbound() {
+    let is_premium = {
+        let acc = state.lock_accounts();
+        acc.active_account().is_premium
+    };
+    if req.text.contains("tg://emoji?id=") && !is_premium {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let allow_mock = state.allow_offline_mock_delivery.load(Ordering::Relaxed);
+    if let Some(tx) = state
+        .wait_for_outbound(std::time::Duration::from_secs(10))
+        .await
+    {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let cmd = OutboundCommand::EditMessage {
             chat_id,
@@ -6864,12 +7271,23 @@ async fn edit_message_handler(
             reply: reply_tx,
         };
         if tx.send(cmd).await.is_ok() {
-            if let Ok(Ok(Ok(updated))) =
-                tokio::time::timeout(std::time::Duration::from_secs(6), reply_rx).await
-            {
-                return Ok(Json(updated));
+            match tokio::time::timeout(std::time::Duration::from_secs(20), reply_rx).await {
+                Ok(Ok(Ok(updated))) => return Ok(Json(updated)),
+                Ok(Ok(Err(e))) if !allow_mock => {
+                    if e.to_string().contains("PREMIUM_ACCOUNT_REQUIRED") {
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+                Err(_) if !allow_mock => return Err(StatusCode::GATEWAY_TIMEOUT),
+                Ok(Err(_)) if !allow_mock => return Err(StatusCode::SERVICE_UNAVAILABLE),
+                _ => {}
             }
+        } else if !allow_mock {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
+    } else if !allow_mock {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
 
     let now = std::time::SystemTime::now()
@@ -6920,7 +7338,11 @@ async fn forward_messages_handler(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    if let Some(tx) = state.clone_outbound() {
+    let allow_mock = state.allow_offline_mock_delivery.load(Ordering::Relaxed);
+    if let Some(tx) = state
+        .wait_for_outbound(std::time::Duration::from_secs(10))
+        .await
+    {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let cmd = OutboundCommand::ForwardMessages {
             from_chat_id,
@@ -6929,15 +7351,23 @@ async fn forward_messages_handler(
             reply: reply_tx,
         };
         if tx.send(cmd).await.is_ok() {
-            if let Ok(Ok(Ok(messages))) =
-                tokio::time::timeout(std::time::Duration::from_secs(8), reply_rx).await
-            {
-                return Ok(Json(ForwardMessagesResponse {
-                    messages,
-                    delivered_to_telegram: true,
-                }));
+            match tokio::time::timeout(std::time::Duration::from_secs(20), reply_rx).await {
+                Ok(Ok(Ok(messages))) => {
+                    return Ok(Json(ForwardMessagesResponse {
+                        messages,
+                        delivered_to_telegram: true,
+                    }));
+                }
+                Ok(Ok(Err(_))) if !allow_mock => return Err(StatusCode::BAD_GATEWAY),
+                Err(_) if !allow_mock => return Err(StatusCode::GATEWAY_TIMEOUT),
+                Ok(Err(_)) if !allow_mock => return Err(StatusCode::SERVICE_UNAVAILABLE),
+                _ => {}
             }
+        } else if !allow_mock {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
+    } else if !allow_mock {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
 
     let now = std::time::SystemTime::now()
@@ -7064,7 +7494,19 @@ async fn send_reaction_handler(
         return Err(StatusCode::LOCKED);
     }
 
-    if let Some(tx) = state.clone_outbound() {
+    let is_premium = {
+        let acc = state.lock_accounts();
+        acc.active_account().is_premium
+    };
+    if !req.remove && req.custom_emoji_id.is_some() && !is_premium {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let allow_mock = state.allow_offline_mock_delivery.load(Ordering::Relaxed);
+    if let Some(tx) = state
+        .wait_for_outbound(std::time::Duration::from_secs(10))
+        .await
+    {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let cmd = OutboundCommand::SendReaction {
             chat_id,
@@ -7075,12 +7517,23 @@ async fn send_reaction_handler(
             reply: reply_tx,
         };
         if tx.send(cmd).await.is_ok() {
-            if let Ok(Ok(Ok(updated))) =
-                tokio::time::timeout(std::time::Duration::from_secs(6), reply_rx).await
-            {
-                return Ok(Json(updated));
+            match tokio::time::timeout(std::time::Duration::from_secs(10), reply_rx).await {
+                Ok(Ok(Ok(updated))) => return Ok(Json(updated)),
+                Ok(Ok(Err(e))) if !allow_mock => {
+                    if e.to_string().contains("PREMIUM_ACCOUNT_REQUIRED") {
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+                Err(_) if !allow_mock => return Err(StatusCode::GATEWAY_TIMEOUT),
+                Ok(Err(_)) if !allow_mock => return Err(StatusCode::SERVICE_UNAVAILABLE),
+                _ => {}
             }
+        } else if !allow_mock {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
+    } else if !allow_mock {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
 
     let max_reactions = {
@@ -7139,8 +7592,8 @@ async fn get_stickers_catalog_handler(
         .unwrap_or_default()
         .as_secs() as i64;
     let effective_premium = {
-        let proc = state.lock_processor();
-        proc.settings().theme.local_telegram_premium
+        let acc = state.lock_accounts();
+        acc.active_account().is_premium
     };
 
     if query.refresh != Some(true) {
@@ -7629,6 +8082,13 @@ async fn update_emoji_status_handler(
     if state.is_locked.load(Ordering::SeqCst) {
         return Err(StatusCode::LOCKED);
     }
+    let is_premium = {
+        let acc = state.lock_accounts();
+        acc.active_account().is_premium
+    };
+    if !req.clear && !is_premium {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let tx = state.clone_outbound().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     tx.send(OutboundCommand::UpdateEmojiStatus {
@@ -7641,6 +8101,9 @@ async fn update_emoji_status_handler(
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     match tokio::time::timeout(std::time::Duration::from_secs(10), reply_rx).await {
         Ok(Ok(Ok(ok))) => Ok(Json(serde_json::json!({ "ok": ok }))),
+        Ok(Ok(Err(e))) if e.to_string().contains("PREMIUM_ACCOUNT_REQUIRED") => {
+            Err(StatusCode::FORBIDDEN)
+        }
         _ => Err(StatusCode::BAD_GATEWAY),
     }
 }
@@ -8088,9 +8551,9 @@ fn run_curl_bytes(url: &str, proxy_url: Option<&str>) -> Option<Vec<u8>> {
                 // Never bypass a configured proxy silently
                 return None;
             }
-            // Upgrade socks5:// -> socks5h:// to avoid local DNS leaks
-            let safe_proxy = if let Some(rest) = trimmed.strip_prefix("socks5://") {
-                format!("socks5h://{rest}")
+            // Upgrade socks5:// -> socks5h:// (case-insensitive) to avoid local DNS leaks
+            let safe_proxy = if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("socks5://") {
+                format!("socks5h://{}", &trimmed[9..])
             } else {
                 trimmed.to_string()
             };
@@ -11160,5 +11623,65 @@ mod tests {
         assert_eq!(auth_json["has_session"], true);
         assert_eq!(auth_json["has_api_credentials"], false);
         assert_eq!(auth_json["needs_auth"], true);
+    }
+
+    #[tokio::test]
+    async fn test_step45_prod_delivery_rejects_without_telegram_and_gates_premium() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tg_storage::Vault::open(tmp.path().join("m.db"), tmp.path().join("media")).unwrap();
+        let proc = EventProcessor::new(vault, 1024 * 1024).unwrap();
+        let accounts = crate::accounts::AccountManager::load_or_init(tmp.path()).unwrap();
+        let (tx, _rx) = tokio::sync::broadcast::channel(16);
+        let token = "tok45".to_string();
+        let state = Arc::new(SharedDaemonState::new(proc, tx, token.clone(), accounts, false));
+        // Explicitly enable strict production delivery (no silent fake local fallback)
+        state.allow_offline_mock_delivery.store(false, Ordering::SeqCst);
+        let app = build_router(state.clone());
+
+        // 1. Non-premium custom emoji must be rejected with 403 Forbidden
+        let res_prem = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .header("Host", "127.0.0.1:17420")
+                    .header("X-Mirage-Token", &token)
+                    .header("Content-Type", "application/json")
+                    .uri("/api/chats/100/messages")
+                    .body(axum::body::Body::from(
+                        r#"{"text":"[🔥](tg://emoji?id=5368324170671202286)","reply_to_msg_id":null,"custom_emoji_ids":["5368324170671202286"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_prem.status(), StatusCode::FORBIDDEN);
+
+        // 2. Bad Origin header rejected with 403 even on /health
+        let res_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .header("Host", "127.0.0.1:17420")
+                    .header("Origin", "https://evil.example")
+                    .uri("/health")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_origin.status(), StatusCode::FORBIDDEN);
+
+        // 3. Active MIME allowlist rejects MHTML / PDF / mathml+xml
+        assert!(is_active_content_mime("multipart/related"));
+        assert!(is_active_content_mime("application/pdf"));
+        assert!(is_active_content_mime("application/mathml+xml"));
+        assert!(!is_active_content_mime("image/webp"));
+        assert!(!is_active_content_mime("audio/ogg"));
+
+        // 4. Account generation increments monotonically
+        let g1 = state.current_account_generation();
+        let g2 = state.bump_account_generation();
+        assert_eq!(g2, g1 + 1);
     }
 }

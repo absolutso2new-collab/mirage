@@ -137,6 +137,9 @@ pub fn decode_wav_pcm16_mono(wav_bytes: &[u8]) -> Result<(Vec<f32>, u32), AudioE
     }
     const MAX_DECODE_FRAMES: usize = 48_000 * 600; // 10 min @ 48kHz hard cap against OOM
     let total_frames = raw_data.len() / block_align;
+    if total_frames == 0 {
+        return Err(AudioError::EmptyData);
+    }
     if total_frames > MAX_DECODE_FRAMES {
         return Err(AudioError::InvalidWav(format!(
             "WAV exceeds maximum frame limit ({total_frames} > {MAX_DECODE_FRAMES})"

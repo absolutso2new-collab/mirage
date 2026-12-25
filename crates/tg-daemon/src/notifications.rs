@@ -443,7 +443,7 @@ pub fn spawn_background_notifier(
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .unwrap_or_default()
                                 .as_secs() as i64;
-                            if (now_unix - msg.sent_at).abs() > 600 {
+                            if now_unix.abs_diff(msg.sent_at) > 600 {
                                 continue;
                             }
                             let self_user_id = {

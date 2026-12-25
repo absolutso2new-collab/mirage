@@ -595,7 +595,7 @@ const VirtualizedChatList = React.memo<VirtualizedChatListProps>(({
         showFolderTags &&
         !hasActiveFolder &&
         Boolean(c && (folderTagsByChatId.get(c.chat_id)?.length ?? 0) > 0);
-      return hasTags ? 78 : 62;
+      return hasTags ? 84 : 68;
     },
     [visibleChats, showFolderTags, hasActiveFolder, folderTagsByChatId]
   );

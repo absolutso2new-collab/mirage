@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Mirage Portable Release Builder (v1.0.0)
+Mirage Portable Release Builder (v1.0.1)
 Compiles release binaries for tg-daemon and tg-ui (Mirage.exe),
 assembles isolated staging directory, updates dist_release/Mirage/ (preserving data/.env),
 and produces clean dist_release/Mirage_Portable.zip.
@@ -137,8 +137,8 @@ def populate_bundle_dir(
     readme_dest = target_dir / "README_LAUNCH.txt"
     readme_content = (
         "=====================================================\n"
-        "  MIRAGE v1.0.0 — Telegram Desktop & Background Daemon\n"
-        "  iOS 27 Liquid Glass | Ghost Mode | Offline RNNoise\n"
+        "  MIRAGE v1.0.1 — Telegram Desktop & Background Daemon\n"
+        "  Native Rust MTProto | Ghost Mode | Offline RNNoise\n"
         "=====================================================\n\n"
         "HOW TO LAUNCH:\n\n"
         "1. First launch (GUI Sign-In built in):\n"
@@ -148,7 +148,7 @@ def populate_bundle_dir(
         "     / enter your phone number + 2FA cloud password directly in Mirage.\n"
         "   - (Optional CLI setup: copy .env.example to data/.env and run 'tg-daemon.exe auth')\n\n"
         "2. Regular launch:\n"
-        "   - Double-click Mirage.exe to open the Liquid Glass UI.\n"
+        "   - Double-click Mirage.exe to open the Mirage Desktop UI.\n"
         "   - Mirage automatically starts tg-daemon.exe in the background tray and saves\n"
         "     sessions/media locally inside the ./data folder.\n\n"
         "FEATURES:\n"
@@ -194,7 +194,7 @@ def main() -> None:
         # tauri.conf.json already runs `npm run build` via build.beforeBuildCommand,
         # avoiding a redundant double Vite compilation.
         print("[BUILD] Step 2: Building frontend + Tauri release executable (--no-bundle)...")
-        run_cmd(["npx", "tauri", "build", "--no-bundle"], cwd=tauri_app_dir, env=build_env)
+        run_cmd(["npx", "--no-install", "tauri", "build", "--no-bundle"], cwd=tauri_app_dir, env=build_env)
     else:
         print("[BUILD] Skipping Tauri build as requested by --skip-tauri-build")
 
@@ -292,7 +292,7 @@ def main() -> None:
 
     verify_portable_zip(zip_path, args.skip_tauri_build, forbidden_names, forbidden_exts)
 
-    # Optional Step 4: Build clean Windows Installer (Mirage_Setup_1.0.0.exe) via Inno Setup 6
+    # Optional Step 4: Build clean Windows Installer (Mirage_Setup_1.0.1.exe) via Inno Setup 6
     iss_script = root_dir / "tools" / "mirage_installer.iss"
     iscc_candidates = [
         shutil.which("iscc"),
@@ -312,7 +312,7 @@ def main() -> None:
             ],
             cwd=root_dir,
         )
-        setup_exe = root_dir / "dist_release" / "Mirage_Setup_1.0.0.exe"
+        setup_exe = root_dir / "dist_release" / "Mirage_Setup_1.0.1.exe"
         if setup_exe.is_file():
             setup_mb = setup_exe.stat().st_size / (1024 * 1024)
             print(f" -> Built clean Windows installer: {setup_exe.name} ({setup_mb:.2f} MB)")
@@ -349,16 +349,19 @@ def verify_portable_zip(
     if len(repo_name) >= 5 and repo_name != "mirage":
         binary_leak_needles.append((f"REPO_DIR({repo_name})", repo_name.encode("utf-8")))
 
-    env_path = zip_path.resolve().parent.parent / ".env"
     env_secret_values: list[tuple[str, bytes]] = []
-    if env_path.is_file():
-        for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            line = line.strip()
-            if "=" in line and not line.startswith("#"):
-                k, v = line.split("=", 1)
-                v = v.strip().strip('"').strip("'")
-                if len(v) >= 6:
-                    env_secret_values.append((f"ENV_{k.strip()}", v.encode("utf-8")))
+    for env_path in (
+        zip_path.resolve().parent.parent / ".env",
+        zip_path.resolve().parent.parent / "data" / ".env",
+    ):
+        if env_path.is_file():
+            for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if "=" in line and not line.startswith("#"):
+                    k, v = line.split("=", 1)
+                    v = v.strip().strip('"').strip("'")
+                    if len(v) >= 6:
+                        env_secret_values.append((f"ENV_{k.strip()}", v.encode("utf-8")))
 
     text_exts = {".txt", ".md", ".json", ".toml", ".yml", ".yaml", ".example", ""}
     found_daemon = False

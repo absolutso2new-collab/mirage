@@ -24,10 +24,7 @@ static CALL_DIAG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Appends a timestamped diagnostic line to `call_diag.log` next to the daemon executable
 /// only when `MIRAGE_CALL_DIAG` or `MIRAGE_DIAG` is set (or in debug builds).
 pub fn append_call_diag(msg: &str) {
-    if !cfg!(debug_assertions)
-        && std::env::var_os("MIRAGE_CALL_DIAG").is_none()
-        && std::env::var_os("MIRAGE_DIAG").is_none()
-    {
+    if std::env::var_os("MIRAGE_CALL_DIAG").is_none() {
         return;
     }
     let _guard = CALL_DIAG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -205,6 +202,14 @@ impl ActiveCallRegistry {
 
     pub fn is_empty(&self) -> bool {
         self.calls.is_empty()
+    }
+
+    pub fn snapshot_all(&self) -> Vec<ActiveCallCryptoState> {
+        self.calls.values().cloned().collect()
+    }
+
+    pub fn drain_all(&mut self) -> Vec<ActiveCallCryptoState> {
+        self.calls.drain().map(|(_, v)| v).collect()
     }
 
     pub fn prune_stale(&mut self, now_unix: i64, max_age_secs: i64) -> usize {
@@ -640,6 +645,8 @@ pub fn decrypt_signaling_messages(
     }
 
     let mut pos = 0usize;
+    let mut total_decompressed: usize = 0;
+    const MAX_SIGNALING_CHUNKS_PER_PACKET: usize = 32;
     while pos + 5 <= body.len() {
         let current_seq = u32::from_be_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
         let counter = current_seq & SEQ_COUNTER_MASK;
@@ -651,6 +658,9 @@ pub fn decrypt_signaling_messages(
                 continue;
             }
             MSG_TYPE_CUSTOM => {
+                if messages.len() >= MAX_SIGNALING_CHUNKS_PER_PACKET {
+                    bail!("Too many signaling chunks in single packet");
+                }
                 if pos + 4 > body.len() {
                     break;
                 }
@@ -667,6 +677,10 @@ pub fn decrypt_signaling_messages(
                 } else {
                     raw_chunk.to_vec()
                 };
+                total_decompressed = total_decompressed.saturating_add(payload.len());
+                if total_decompressed > MAX_DECOMPRESSED_SIGNALING_BYTES {
+                    bail!("Total decompressed signaling payload exceeds 2 MiB limit");
+                }
                 if (current_seq & SEQ_REQUIRES_ACK_BIT) != 0 {
                     acks_needed.push(current_seq);
                 }

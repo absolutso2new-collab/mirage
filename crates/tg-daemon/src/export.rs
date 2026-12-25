@@ -405,9 +405,10 @@ pub fn write_export_bundle(
                 .collect::<String>()
                 .to_ascii_lowercase();
             let safe_ext = match clean_ext.as_str() {
+                "jpg" | "jpeg" | "png" | "webp" | "gif" | "mp4" | "webm" | "ogg" | "opus"
+                | "wav" | "mp3" | "m4a" | "flac" | "aac" | "tgs" | "txt" | "pdf" => clean_ext,
                 "" => "bin".to_string(),
-                "html" | "htm" | "svg" | "js" | "mjs" | "xml" | "xhtml" => format!("{clean_ext}.txt"),
-                _ => clean_ext,
+                _ => format!("{clean_ext}.txt"),
             };
             let file_name = format!("msg_{}.{safe_ext}", m.message_id);
             let dest = media_dir.join(&file_name);
@@ -435,12 +436,24 @@ pub fn write_export_bundle(
 
     let mut json_path = None;
     if write_json {
+        let json_messages: Vec<serde_json::Value> = messages
+            .iter()
+            .map(|m| {
+                let mut val = serde_json::to_value(m).unwrap_or(serde_json::Value::Null);
+                if let Some(rel) = rel_media_paths.get(&m.message_id) {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("file".to_string(), serde_json::Value::String(rel.clone()));
+                    }
+                }
+                val
+            })
+            .collect();
         let payload = serde_json::json!({
             "name": chat_title,
             "id": chat_id,
             "exported_by": "Mirage Desktop",
             "messages_count": messages.len(),
-            "messages": messages,
+            "messages": json_messages,
         });
         let p = export_dir.join("result.json");
         let bytes = serde_json::to_vec_pretty(&payload)?;

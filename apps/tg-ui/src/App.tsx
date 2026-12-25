@@ -313,7 +313,7 @@ const DEFAULT_SETTINGS: MirageSettings = {
     show_chat_id: false,
     hide_folder_badges: false,
     hide_all_chats_folder: false,
-    local_telegram_premium: true,
+    local_telegram_premium: false,
     theme_mode: 'oled',
     show_folder_tags: true,
     wallpaper_blur: 0,
@@ -1417,14 +1417,10 @@ export const App: React.FC = () => {
     const rootEl = document.documentElement;
     const root = rootEl.style;
     root.setProperty('--font-ios', resolveFontStack(theme.font_family));
-    const blurPx = Math.max(0, Math.min(36, Number(theme.blur_radius ?? 0)));
-    const wpBlurPx = Math.max(0, Math.min(36, Number(theme.wallpaper_blur ?? blurPx)));
-    const opacityVal = Math.max(0.55, Math.min(1, Number(theme.opacity ?? 0.92)));
+    const wpBlurPx = Math.max(0, Math.min(36, Number(theme.wallpaper_blur ?? 0)));
     const wpDimVal = Math.max(0, Math.min(0.88, Number(theme.wallpaper_dim ?? 0.35)));
-    root.setProperty('--glass-blur', `${blurPx}px`);
     root.setProperty('--wp-blur', `${wpBlurPx}px`);
     root.setProperty('--wp-filter', wpBlurPx > 0 ? `blur(${wpBlurPx}px)` : 'none');
-    root.setProperty('--glass-opacity', String(opacityVal));
     root.setProperty('--wp-dim', String(wpDimVal));
     root.setProperty('--bubble-radius', `${theme.bubble_radius ?? 15}px`);
     const av = theme.avatar_radius ?? 50;
@@ -1443,11 +1439,11 @@ export const App: React.FC = () => {
       }
     }
 
-    const glassActive = opacityVal < 0.97 || blurPx > 0;
-    rootEl.setAttribute('data-glass', glassActive ? 'on' : 'off');
+    rootEl.removeAttribute('data-glass');
     rootEl.classList.toggle('reduced-motion', reducedMotion);
     try {
       localStorage.setItem('mirage_theme_mode', theme.theme_mode || 'oled');
+      localStorage.setItem('mirage_color_scheme', themeDef.colorScheme || 'dark');
     } catch {
       // ignore storage errors
     }
@@ -1470,10 +1466,26 @@ export const App: React.FC = () => {
     return Object.keys(icons).length;
   };
 
+  const accountEpochRef = useRef(0);
+
+  const syncTauriLocked = useCallback((locked: boolean) => {
+    const isTauri =
+      typeof window !== 'undefined' &&
+      ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
+    if (isTauri) {
+      void import('@tauri-apps/api/core')
+        .then(({ invoke }) => invoke('set_ui_locked_state', { locked }))
+        .catch(() => {});
+    }
+  }, []);
+
   const loadWorkspaceData = useCallback(async (client: MirageApiClient) => {
+    const epoch = accountEpochRef.current;
     try {
       const lockInfo = await client.getLockStatus();
+      if (epoch !== accountEpochRef.current) return;
       setLockStatus(lockInfo);
+      syncTauriLocked(Boolean(lockInfo.passcode_enabled && lockInfo.locked));
       setPasscodeCacheBlocked(Boolean(lockInfo.passcode_enabled));
       if (lockInfo.passcode_enabled) {
         clearDraftsMemoryAndStorage();
@@ -1502,14 +1514,23 @@ export const App: React.FC = () => {
       // ignore lock probe failure, proceed cautiously
     }
 
-    const [profRes, chatsRes, accsRes, fldsRes, lockRes] = await Promise.allSettled([
+    const [profRes, chatsRes, accsRes, fldsRes, lockRes, settingsRes] = await Promise.allSettled([
       client.getProfile(),
       client.listChats(1500),
       client.listAccounts(),
       client.listFolders(),
       client.getLockStatus(),
+      client.getSettings(),
     ]);
+    if (epoch !== accountEpochRef.current) return;
 
+    if (settingsRes.status === 'fulfilled') {
+      setSettings(settingsRes.value);
+      applyThemeCss(
+        settingsRes.value.theme,
+        settingsRes.value.advanced.power_saving_disable_animations
+      );
+    }
     if (profRes.status === 'fulfilled') setProfile(profRes.value);
     if (chatsRes.status === 'fulfilled') {
       const sorted = [...chatsRes.value].sort(
@@ -1540,6 +1561,7 @@ export const App: React.FC = () => {
           void client
             .listMessages(ch.chat_id, 50, 0, undefined, false)
             .then((rows) => {
+              if (epoch !== accountEpochRef.current) return;
               if (rows.length > 0 && !messagesCacheRef.current.has(ch.chat_id)) {
                 const ordered = [...rows].sort(
                   (a, b) => a.sent_at - b.sent_at || a.message_id - b.message_id
@@ -2487,6 +2509,7 @@ export const App: React.FC = () => {
           const switchedId = (event.payload as { id?: string } | undefined)?.id ?? null;
           clearMediaNegativeCache();
           if (switchedId && activeAccountIdRef.current && switchedId !== activeAccountIdRef.current) {
+            accountEpochRef.current += 1;
             messagesCacheRef.current.clear();
             hasMoreCacheRef.current.clear();
             hasMoreNewerCacheRef.current.clear();
@@ -2497,13 +2520,37 @@ export const App: React.FC = () => {
             seenNotifIdsRef.current.clear();
             clearAllTypingLabels();
             clearAllUploadProgress();
+            clearDraftsMemoryAndStorage();
+            clearPeerSwrStorageAndMemory();
             teardownCallEngine();
-            trimMediaRamCaches();
+            activeCallRef.current = null;
+            setActiveCall(null);
+            setCallLocalStream(null);
+            setCallRemoteStream(null);
+            setInspectorTarget(null);
+            setInspectorLightbox(null);
+            setIsQrModalOpen(false);
+            setIsContactsModalOpen(false);
+            setIsCallsModalOpen(false);
+            setSelectedFolderId(null);
+            setShowcaseData(null);
+            setSelectedChatId(null);
+            setChats([]);
+            setMessages([]);
+            trimMediaRamCaches(true);
             trimStickerAssetCache();
             trimPatternMaskCache();
             setAvatarRefreshKey((k) => k + 1);
           }
           void loadWorkspaceData(apiClient);
+          break;
+        }
+        case 'ResyncRequired': {
+          void loadWorkspaceData(apiClient);
+          const activeCid = selectedChatIdRef.current;
+          if (activeCid !== null) {
+            void loadMessages(activeCid, true);
+          }
           break;
         }
         case 'FoldersUpdated': {
@@ -3196,9 +3243,18 @@ export const App: React.FC = () => {
     });
   };
 
-  const handleSwitchAccount = async (id: string) => {
+  const performSwitchAccount = async (id: string) => {
     if (!apiClient) return;
     try {
+      accountEpochRef.current += 1;
+      if (activeCallRef.current && activeCallRef.current.state !== 'ended') {
+        handleHangupCall();
+      }
+      teardownCallEngine();
+      activeCallRef.current = null;
+      setActiveCall(null);
+      setCallLocalStream(null);
+      setCallRemoteStream(null);
       await apiClient.activateAccount(id);
       clearMediaNegativeCache();
       messagesCacheRef.current.clear();
@@ -3206,18 +3262,49 @@ export const App: React.FC = () => {
       hasMoreNewerCacheRef.current.clear();
       lastRefreshAtRef.current.clear();
       locallyReadMaxMsgRef.current = {};
+      pendingBgMessagesRef.current = [];
+      pendingBgChatsRef.current.clear();
       clearAllTypingLabels();
       clearAllUploadProgress();
-      trimMediaRamCaches();
+      clearDraftsMemoryAndStorage();
+      clearPeerSwrStorageAndMemory();
+      trimMediaRamCaches(true);
       trimStickerAssetCache();
       trimPatternMaskCache();
+      setInspectorTarget(null);
+      setInspectorLightbox(null);
+      setIsQrModalOpen(false);
+      setIsContactsModalOpen(false);
+      setIsCallsModalOpen(false);
+      setSelectedFolderId(null);
+      setShowcaseData(null);
+      setDockTab('chats');
       setSelectedChatId(null);
+      setChats([]);
+      setMessages([]);
       setAvatarRefreshKey((k) => k + 1);
       await loadWorkspaceData(apiClient);
       showToast('Аккаунт переключён', 'success');
     } catch {
       showToast('Не удалось переключить аккаунт', 'danger');
     }
+  };
+
+  const handleSwitchAccount = async (id: string) => {
+    if (!apiClient) return;
+    if (activeCallRef.current && activeCallRef.current.state !== 'ended') {
+      setConfirmModal({
+        title: 'Завершить активный звонок?',
+        message: 'Чтобы переключить аккаунт, текущий звонок будет завершён.',
+        confirmLabel: 'Завершить и переключить',
+        danger: true,
+        onConfirm: async () => {
+          await performSwitchAccount(id);
+        },
+      });
+      return;
+    }
+    await performSwitchAccount(id);
   };
 
   const handleOpenSavedMessages = () => {
@@ -4059,6 +4146,7 @@ export const App: React.FC = () => {
         />
       ) : (
         <div className="ios-workspace td-workspace-enter">
+          <PanelErrorBoundary panelName="IosLeftPane">
           <IosLeftPane
             activeDockTab={dockTab}
             onSelectDockTab={handleSelectDockTabCb}
@@ -4108,11 +4196,13 @@ export const App: React.FC = () => {
             onClearDraft={handleClearDraftCb}
             hasProxy={Boolean(settings.network.proxy_url?.trim())}
           />
+          </PanelErrorBoundary>
 
           {dockTab === 'settings' ? (
             <div className="tg-scroll-shell" style={{ flex: 1, height: '100%', minWidth: 0, position: 'relative', display: 'flex' }}>
-              <div ref={settingsScrollRef} className="ios-scroll" style={{ flex: 1, height: '100%', padding: '28px 32px' }}>
-                <div style={{ maxWidth: 740, margin: '0 auto' }}>
+              <div ref={settingsScrollRef} className="ios-scroll" style={{ flex: 1, height: '100%', padding: '16px 22px' }}>
+                <div style={{ maxWidth: 700, margin: '0 auto' }}>
+                  <PanelErrorBoundary panelName="SettingsView">
                   <SettingsView
                     settings={settings}
                     onSave={handleSaveSettings}
@@ -4144,6 +4234,7 @@ export const App: React.FC = () => {
                       if (!apiClientRef.current) return;
                       void apiClientRef.current.getLockStatus().then((ls) => {
                         setLockStatus(ls);
+                        syncTauriLocked(Boolean(ls.passcode_enabled && ls.locked));
                         setPasscodeCacheBlocked(Boolean(ls.passcode_enabled));
                         if (ls.passcode_enabled) {
                           clearDraftsMemoryAndStorage();
@@ -4157,6 +4248,7 @@ export const App: React.FC = () => {
                       }).catch(() => {});
                     }}
                   />
+                  </PanelErrorBoundary>
                 </div>
               </div>
               <CustomScrollbar scrollRef={settingsScrollRef} variant="list" contentVersion={settingsSection} />

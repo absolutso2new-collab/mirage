@@ -69,6 +69,35 @@ fn parse_markdown_to_mtproto_entities(input: &str) -> (String, Vec<tl::enums::Me
     while pos < bytes.len() {
         let rest = &input[pos..];
         let mut matched = false;
+        // Custom emoji markdown [alt](tg://emoji?id=1234567890) -> MessageEntityCustomEmoji
+        if rest.starts_with('[') {
+            if let Some(close_bracket) = rest.find("](tg://emoji?id=") {
+                let alt = &rest[1..close_bracket];
+                let after_prefix = &rest[close_bracket + "](tg://emoji?id=".len()..];
+                if let Some(close_paren) = after_prefix.find(')') {
+                    let id_str = after_prefix[..close_paren].trim();
+                    if !alt.is_empty() {
+                        if let Ok(doc_id) = id_str.parse::<i64>() {
+                            let alt_utf16: i32 = alt.chars().map(|c| c.len_utf16() as i32).sum();
+                            if alt_utf16 > 0 {
+                                let offset = utf16_len;
+                                out.push_str(alt);
+                                utf16_len += alt_utf16;
+                                entities.push(tl::enums::MessageEntity::CustomEmoji(
+                                    tl::types::MessageEntityCustomEmoji {
+                                        offset,
+                                        length: alt_utf16,
+                                        document_id: doc_id,
+                                    },
+                                ));
+                                pos += close_bracket + "](tg://emoji?id=".len() + close_paren + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Fenced code block ```lang\ncode``` -> MessageEntityPre
         if let Some(after_open) = rest.strip_prefix("```") {
             if let Some(close_rel) = after_open.find("```") {
@@ -2525,9 +2554,15 @@ struct MtprotoCtx {
     story_media_cache: Arc<std::sync::Mutex<HashMap<i32, CachedStoryMedia>>>,
     bg_emojis_cache: Arc<tokio::sync::Mutex<Option<(i64, BackgroundEmojisResponse)>>>,
     refreshed_sticker_sets: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    account_gen: u64,
+    cache_root: PathBuf,
 }
 
 impl MtprotoCtx {
+    fn is_current_epoch(&self) -> bool {
+        self.state.current_account_generation() == self.account_gen
+    }
+
     fn cache_peer(&self, chat_id: i64, pref: PeerRef) {
         let mut guard = self.peers_cache.lock().unwrap_or_else(|p| p.into_inner());
         insert_peer_cache(&mut guard, chat_id, pref);
@@ -2539,11 +2574,43 @@ impl MtprotoCtx {
     }
 
     fn cache_document(&self, doc: tl::types::Document) {
+        if !self.is_current_epoch() {
+            return;
+        }
         let doc_id = doc.id;
+        // Immediately persist inline PhotoCachedSize thumbnail (0 network RPCs on picker open)
+        if let Some(thumbs) = doc.thumbs.as_ref() {
+            for t in thumbs {
+                if let tl::enums::PhotoSize::PhotoCachedSize(c) = t {
+                    if !c.bytes.is_empty() {
+                        let (_, ext) =
+                            detect_mime_and_ext_from_bytes(&c.bytes).unwrap_or(("image/webp", "webp"));
+                        let thumbs_dir = self.cache_root.join("doc_thumbs");
+                        let final_path = thumbs_dir.join(format!("{doc_id}.{ext}"));
+                        if !final_path.exists() {
+                            let _ = std::fs::create_dir_all(&thumbs_dir);
+                            let tmp_p = thumbs_dir.join(format!(
+                                ".tmp_ic_{}_{}.webp",
+                                doc_id,
+                                uuid::Uuid::new_v4().simple()
+                            ));
+                            if std::fs::write(&tmp_p, &c.bytes).is_ok()
+                                && std::fs::rename(&tmp_p, &final_path).is_err()
+                            {
+                                let _ = std::fs::remove_file(&tmp_p);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
         let bytes = tl::enums::Document::Document(doc.clone()).to_bytes();
         {
             let proc = self.state.lock_processor();
-            let _ = proc.vault().upsert_doc_meta(doc_id, &bytes, unix_now());
+            if self.is_current_epoch() {
+                let _ = proc.vault().upsert_doc_meta(doc_id, &bytes, unix_now());
+            }
         }
         let mut guard = self.doc_cache.lock().unwrap_or_else(|p| p.into_inner());
         if guard.len() >= MAX_DOC_CACHE_ENTRIES && !guard.contains_key(&doc_id) {
@@ -3356,19 +3423,34 @@ impl Downloadable for ThumbDownloadable {
     }
 }
 
-fn pick_best_thumb(thumbs: Vec<PhotoSize>, dc_id: Option<i32>) -> (Option<ThumbDownloadable>, Option<Vec<u8>>) {
-    let mut inline_fallback: Option<Vec<u8>> = None;
+fn pick_best_thumb(
+    thumbs: Vec<PhotoSize>,
+    dc_id: Option<i32>,
+) -> (Option<ThumbDownloadable>, Option<Vec<u8>>, Option<Vec<u8>>) {
+    let mut cached_inline: Option<Vec<u8>> = None;
+    let mut stripped_inline: Option<Vec<u8>> = None;
     let mut best_medium: Option<(i32, ThumbDownloadable)> = None;
 
     for ps in thumbs {
         let ptype = ps.photo_type();
-        if matches!(ps, PhotoSize::Stripped(_) | PhotoSize::Cached(_)) {
-            if let Some(bytes) = ps.to_data() {
-                if !bytes.is_empty() {
-                    inline_fallback = Some(bytes);
+        match &ps {
+            PhotoSize::Cached(_) => {
+                if let Some(bytes) = ps.to_data() {
+                    if !bytes.is_empty() {
+                        cached_inline = Some(bytes);
+                    }
                 }
+                continue;
             }
-            continue;
+            PhotoSize::Stripped(_) => {
+                if let Some(bytes) = ps.to_data() {
+                    if !bytes.is_empty() {
+                        stripped_inline = Some(bytes);
+                    }
+                }
+                continue;
+            }
+            _ => {}
         }
         if let Some(loc) = ps.to_raw_input_location() {
             let score = match ptype.as_str() {
@@ -3392,7 +3474,7 @@ fn pick_best_thumb(thumbs: Vec<PhotoSize>, dc_id: Option<i32>) -> (Option<ThumbD
         }
     }
 
-    (best_medium.map(|(_, td)| td), inline_fallback)
+    (best_medium.map(|(_, td)| td), cached_inline, stripped_inline)
 }
 
 async fn download_message_thumb_concurrent(
@@ -3469,7 +3551,7 @@ async fn download_message_thumb_concurrent(
         };
         cache_message_documents(&ctx, &msg);
 
-        let (remote_td, inline_bytes) = match media {
+        let (remote_td, cached_inline, stripped_inline) = match media {
             Media::Photo(p) => pick_best_thumb(p.thumbs(), p.dc_id()),
             Media::Document(doc) => {
                 if let Some(tl::enums::Photo::Photo(ref cover)) = doc.raw.video_cover {
@@ -3506,13 +3588,14 @@ async fn download_message_thumb_concurrent(
                         );
                         pick_best_thumb(doc.thumbs(), Some(d.dc_id))
                     } else {
-                        (None, None)
+                        (None, None, None)
                     }
                 }
-                _ => (None, None),
+                _ => (None, None, None),
             },
-            _ => (None, None),
+            _ => (None, None, None),
         };
+        let inline_bytes = cached_inline.or(stripped_inline);
 
         if let Some(td) = remote_td {
             let dc_sem = ctx.dc_semaphore(td.dc_id().unwrap_or(2));
@@ -4075,74 +4158,77 @@ async fn download_document_thumb_concurrent(
     let dc_id = Some(doc.dc_id);
     let old_ref = doc.file_reference.clone();
     let wrapped = wrap_tl_doc_for_download(doc.clone(), MediaKind::Document);
-    let (remote_td, inline_bytes) = pick_best_thumb(wrapped.thumbs(), dc_id);
+    let (remote_td, cached_inline, stripped_inline) = pick_best_thumb(wrapped.thumbs(), dc_id);
 
     let result: Result<Option<(PathBuf, String)>> = async {
-        let mut raw_bytes: Option<Vec<u8>> = None;
+        // Priority 1: Use high-quality inline PhotoCachedSize (0 network RPCs, 0ms RTT)
+        let mut raw_bytes: Option<Vec<u8>> = cached_inline.filter(|b| !b.is_empty());
 
-        if let Some(td) = remote_td {
-            let _permit = ctx.doc_sem.acquire().await?;
-            let dc_sem = ctx.dc_semaphore(doc.dc_id);
-            let _dc_permit = dc_sem.acquire().await?;
-            let tmp_path = thumbs_dir.join(format!(
-                ".tmp_docthumb_{}_{}",
-                document_id,
-                uuid::Uuid::new_v4().simple()
-            ));
-            match tokio::time::timeout(
-                Duration::from_secs(15),
-                ctx.client.download_media(&td, &tmp_path),
-            )
-            .await
-            {
-                Ok(Ok(())) => {
-                    if let Ok(bytes) = tokio::fs::read(&tmp_path).await {
-                        if !bytes.is_empty() {
-                            raw_bytes = Some(bytes);
+        if raw_bytes.is_none() {
+            if let Some(td) = remote_td {
+                let _permit = ctx.thumb_sem.acquire().await?;
+                let dc_sem = ctx.dc_semaphore(doc.dc_id);
+                let _dc_permit = dc_sem.acquire().await?;
+                let tmp_path = thumbs_dir.join(format!(
+                    ".tmp_docthumb_{}_{}",
+                    document_id,
+                    uuid::Uuid::new_v4().simple()
+                ));
+                match tokio::time::timeout(
+                    Duration::from_secs(15),
+                    ctx.client.download_media(&td, &tmp_path),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {
+                        if let Ok(bytes) = tokio::fs::read(&tmp_path).await {
+                            if !bytes.is_empty() {
+                                raw_bytes = Some(bytes);
+                            }
                         }
                     }
-                }
-                Ok(Err(err)) => {
-                    let _ = tokio::fs::remove_file(&tmp_path).await;
-                    let err_str = err.to_string();
-                    if maybe_recover_revoked_guest_dc(&ctx, Some(doc.dc_id), &err_str) {
-                        return Ok(None);
-                    }
-                    if err_str.to_uppercase().contains("FILE_REFERENCE")
-                        && refresh_expired_document_meta(&ctx, document_id, Some(&old_ref)).await
-                    {
-                        if let Some(fresh_doc) = ctx.get_cached_document(document_id) {
-                            let fresh_wrapped =
-                                wrap_tl_doc_for_download(fresh_doc.clone(), MediaKind::Document);
-                            let (fresh_td, fresh_inline) =
-                                pick_best_thumb(fresh_wrapped.thumbs(), Some(fresh_doc.dc_id));
-                            if let Some(ftd) = fresh_td {
-                                if tokio::time::timeout(
-                                    Duration::from_secs(15),
-                                    ctx.client.download_media(&ftd, &tmp_path),
-                                )
-                                .await
-                                .is_ok_and(|r| r.is_ok())
-                                {
-                                    if let Ok(bytes) = tokio::fs::read(&tmp_path).await {
-                                        if !bytes.is_empty() {
-                                            raw_bytes = Some(bytes);
+                    Ok(Err(err)) => {
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
+                        let err_str = err.to_string();
+                        if maybe_recover_revoked_guest_dc(&ctx, Some(doc.dc_id), &err_str) {
+                            return Ok(None);
+                        }
+                        if err_str.to_uppercase().contains("FILE_REFERENCE")
+                            && refresh_expired_document_meta(&ctx, document_id, Some(&old_ref)).await
+                        {
+                            if let Some(fresh_doc) = ctx.get_cached_document(document_id) {
+                                let fresh_wrapped =
+                                    wrap_tl_doc_for_download(fresh_doc.clone(), MediaKind::Document);
+                                let (fresh_td, fresh_cached, fresh_stripped) =
+                                    pick_best_thumb(fresh_wrapped.thumbs(), Some(fresh_doc.dc_id));
+                                if let Some(cb) = fresh_cached.filter(|b| !b.is_empty()) {
+                                    raw_bytes = Some(cb);
+                                } else if let Some(ftd) = fresh_td {
+                                    if tokio::time::timeout(
+                                        Duration::from_secs(15),
+                                        ctx.client.download_media(&ftd, &tmp_path),
+                                    )
+                                    .await
+                                    .is_ok_and(|r| r.is_ok())
+                                    {
+                                        if let Ok(bytes) = tokio::fs::read(&tmp_path).await {
+                                            if !bytes.is_empty() {
+                                                raw_bytes = Some(bytes);
+                                            }
                                         }
                                     }
-                                }
-                            } else if let Some(ib) = fresh_inline {
-                                if !ib.is_empty() {
+                                } else if let Some(ib) = fresh_stripped.filter(|b| !b.is_empty()) {
                                     raw_bytes = Some(ib);
                                 }
                             }
                         }
                     }
+                    Err(_) => {
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
+                    }
                 }
-                Err(_) => {
-                    let _ = tokio::fs::remove_file(&tmp_path).await;
-                }
+                let _ = tokio::fs::remove_file(&tmp_path).await;
             }
-            let _ = tokio::fs::remove_file(&tmp_path).await;
         }
 
         if raw_bytes.is_none() {
@@ -4151,7 +4237,7 @@ async fn download_document_thumb_concurrent(
                 || doc.mime_type.contains("webm")
                 || doc.mime_type.contains("webp");
             if !is_transparent_sticker_doc {
-                if let Some(bytes) = inline_bytes {
+                if let Some(bytes) = stripped_inline {
                     if !bytes.is_empty() {
                         raw_bytes = Some(bytes);
                     }
@@ -4263,6 +4349,24 @@ async fn upsert_synced_dialog(
 
     let title = if chat_id == ctx.me_user_id {
         "Избранное".to_string()
+    } else if let Peer::User(u) = peer {
+        match &u.raw {
+            tl::enums::User::User(raw_u) => {
+                if raw_u.deleted {
+                    "Удалённый аккаунт".to_string()
+                } else {
+                    let first = raw_u.first_name.as_deref().unwrap_or("").trim();
+                    let last = raw_u.last_name.as_deref().unwrap_or("").trim();
+                    let full = format!("{first} {last}").trim().to_string();
+                    if !full.is_empty() {
+                        full
+                    } else {
+                        peer.name().unwrap_or("Unknown").to_string()
+                    }
+                }
+            }
+            _ => peer.name().unwrap_or("Unknown").to_string(),
+        }
     } else {
         peer.name().unwrap_or("Unknown").to_string()
     };
@@ -4449,15 +4553,23 @@ async fn upsert_synced_dialog(
         ..Default::default()
     };
 
+    if !ctx.is_current_epoch() {
+        return chat;
+    }
     let hydrated = {
         let mut proc = ctx.state.lock_processor();
+        if !ctx.is_current_epoch() {
+            return chat;
+        }
         let _ = proc.handle_event(IncomingEvent::ChatUpsert(chat.clone()));
         proc.vault().get_chat(chat_id).ok().flatten().unwrap_or(chat)
     };
-    let _ = ctx
-        .state
-        .events_tx
-        .send(DaemonPushEvent::ChatUpdated(hydrated.clone()));
+    if ctx.is_current_epoch() {
+        let _ = ctx
+            .state
+            .events_tx
+            .send(DaemonPushEvent::ChatUpdated(hydrated.clone()));
+    }
     hydrated
 }
 
@@ -5310,18 +5422,24 @@ impl InteractiveAuthSession {
     }
 
     async fn load_password_token(&self) -> Result<grammers_client::client::PasswordToken> {
-        let pwd: tl::types::account::Password = self
-            .client
-            .invoke(&tl::functions::account::GetPassword {})
-            .await?
-            .into();
+        let pwd: tl::types::account::Password = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.client.invoke(&tl::functions::account::GetPassword {}),
+        )
+        .await
+        .map_err(|_| anyhow!("GetPassword timed out (10s)"))??
+        .into();
         Ok(grammers_client::client::PasswordToken::new(pwd))
     }
 
     pub async fn start_or_poll_qr(&mut self) -> Result<AuthFlowPollResult> {
         use base64::Engine as _;
 
-        if self.client.is_authorized().await.unwrap_or(false) {
+        if tokio::time::timeout(Duration::from_secs(10), self.client.is_authorized())
+            .await
+            .map_err(|_| anyhow!("QR auth is_authorized timed out (10s)"))?
+            .unwrap_or(false)
+        {
             self.finalize_qr_authorization(None).await;
             return Ok(AuthFlowPollResult {
                 state: "authorized".to_string(),
@@ -5335,14 +5453,16 @@ impl InteractiveAuthSession {
             });
         }
 
-        let res = match self
-            .client
-            .invoke(&tl::functions::auth::ExportLoginToken {
+        let res = match tokio::time::timeout(
+            Duration::from_secs(10),
+            self.client.invoke(&tl::functions::auth::ExportLoginToken {
                 api_id: self.api_id,
                 api_hash: self.api_hash.clone(),
                 except_ids: Vec::new(),
-            })
-            .await
+            }),
+        )
+        .await
+        .map_err(|_| anyhow!("QR ExportLoginToken timed out (10s)"))?
         {
             Ok(r) => r,
             Err(e) => {
@@ -5384,13 +5504,15 @@ impl InteractiveAuthSession {
                     use grammers_session::Session as _;
                     let _ = self.session.set_home_dc_id(mig.dc_id).await;
                 }
-                match self
-                    .client
-                    .invoke_in_dc(
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    self.client.invoke_in_dc(
                         mig.dc_id,
                         &tl::functions::auth::ImportLoginToken { token: mig.token },
-                    )
-                    .await
+                    ),
+                )
+                .await
+                .map_err(|_| anyhow!("ImportLoginToken timed out (10s)"))?
                 {
                     Ok(tl::enums::auth::LoginToken::Success(s)) => {
                         self.finalize_qr_authorization(Some(s.authorization)).await;
@@ -5617,8 +5739,48 @@ pub async fn run_collector(config: &DaemonConfig) -> Result<()> {
 pub async fn run_collector_shared(
     config: &DaemonConfig,
     state: Arc<SharedDaemonState>,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
+    let account_gen = state.current_account_generation();
+    let active_account_id = {
+        let acc = state.lock_accounts();
+        acc.active_account().id
+    };
+    let (session_shutdown_tx, mut session_shutdown_rx) = tokio::sync::watch::channel(false);
+    {
+        let mut c = state
+            .collector_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = c.replace(session_shutdown_tx.clone()) {
+            let _ = prev.send(true);
+        }
+    }
+    struct SessionShutdownGuard {
+        tx: tokio::sync::watch::Sender<bool>,
+        bridge: Option<tokio::task::JoinHandle<()>>,
+    }
+    impl Drop for SessionShutdownGuard {
+        fn drop(&mut self) {
+            let _ = self.tx.send(true);
+            if let Some(h) = self.bridge.take() {
+                h.abort();
+            }
+        }
+    }
+    let mut global_rx_bridge = shutdown_rx.clone();
+    let bridge_tx = session_shutdown_tx.clone();
+    let bridge_handle = tokio::spawn(async move {
+        if *global_rx_bridge.borrow() || global_rx_bridge.changed().await.is_ok() {
+            let _ = bridge_tx.send(true);
+        }
+    });
+    let _session_guard = SessionShutdownGuard {
+        tx: session_shutdown_tx,
+        bridge: Some(bridge_handle),
+    };
+    let shutdown_rx = &mut session_shutdown_rx;
+
     tokio::fs::create_dir_all(&config.data_dir).await?;
     tokio::fs::create_dir_all(&config.media_root).await?;
 
@@ -5654,6 +5816,9 @@ pub async fn run_collector_shared(
         anyhow::bail!("Session is not authorized. Run: cargo run -p tg-daemon -- auth");
     }
 
+    if state.current_account_generation() != account_gen || *shutdown_rx.borrow() {
+        return Ok(());
+    }
     state.session_unauthorized.store(false, Ordering::SeqCst);
     state.auth_flow_active.store(false, Ordering::SeqCst);
 
@@ -5675,40 +5840,45 @@ pub async fn run_collector_shared(
     }
     let _guard = ConnGuard(state.clone());
 
-    struct ResetCallFlagOnDrop(Arc<SharedDaemonState>);
-    impl Drop for ResetCallFlagOnDrop {
-        fn drop(&mut self) {
-            self.0.set_has_active_calls(false);
-        }
-    }
-    let _call_flag_guard = ResetCallFlagOnDrop(state.clone());
-
     let me = tokio::time::timeout(Duration::from_secs(6), client.get_me())
         .await
         .map_err(|_| anyhow!("MTProto get_me() timed out (6s)"))??;
+    if state.current_account_generation() != account_gen || *shutdown_rx.borrow() {
+        return Ok(());
+    }
     let me_user_id = match me.id().bot_api_dialog_id() {
         Some(id) => id,
         None => me.raw.id(),
     };
     let full_name = me.full_name();
     let username = me.username().map(|s| s.to_string());
-    let phone_masked = me.phone().map(format_phone_human);
+    let phone_masked = me.phone().map(|p| {
+        let digits: String = p.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 6 {
+            format!("+{} *** {}", &digits[..digits.len().min(2)], &digits[digits.len() - 4..])
+        } else {
+            format_phone_human(p)
+        }
+    });
     let is_premium = match &me.raw {
         tl::enums::User::User(u) => u.premium,
         _ => false,
     };
     tracing::info!(
-        "Mirage Daemon connected as: {} (@{}, ID: {}, Premium: {})",
-        full_name,
-        username.as_deref().unwrap_or("none"),
+        "Mirage Daemon connected (account_id={}, uid={}, premium={})",
+        active_account_id,
         me_user_id,
         is_premium
     );
 
-    // 1. Update active account profile
+    // 1. Update profile strictly for this session's account_id (never clobber a newly switched slot)
     let active_slot = {
         let mut accounts_guard = state.lock_accounts();
-        match accounts_guard.update_active_profile(
+        if state.current_account_generation() != account_gen {
+            return Ok(());
+        }
+        match accounts_guard.update_account_profile_by_id(
+            &active_account_id,
             full_name,
             username,
             phone_masked,
@@ -5717,15 +5887,19 @@ pub async fn run_collector_shared(
         ) {
             Ok(slot) => Some(slot),
             Err(e) => {
-                tracing::warn!("Failed to update active profile in AccountManager: {e}");
+                tracing::warn!("Failed to update account profile in AccountManager: {e}");
                 None
             }
         }
     };
-    {
+    let session_cache_root = {
         let proc = state.lock_processor();
+        if state.current_account_generation() != account_gen {
+            return Ok(());
+        }
         let _ = proc.vault().normalize_saved_messages_outgoing(me_user_id);
-    }
+        proc.vault().cache_root().to_path_buf()
+    };
 
     let ctx = MtprotoCtx {
         client: client.clone(),
@@ -5746,14 +5920,14 @@ pub async fn run_collector_shared(
         inflight_thumbs: Arc::new(std::sync::Mutex::new(HashMap::new())),
         inflight_docs: Arc::new(std::sync::Mutex::new(HashMap::new())),
         inflight_doc_thumbs: Arc::new(std::sync::Mutex::new(HashMap::new())),
-        active_calls: Arc::new(std::sync::Mutex::new(
-            crate::calls::ActiveCallRegistry::default(),
-        )),
+        active_calls: state.active_calls.clone(),
         call_signaling_tx_lock: Arc::new(tokio::sync::Mutex::new(())),
         peer_photo_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
         story_media_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
         bg_emojis_cache: Arc::new(tokio::sync::Mutex::new(None)),
         refreshed_sticker_sets: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        account_gen,
+        cache_root: session_cache_root,
     };
 
     if let Ok(Some(self_ref)) = me.to_ref().await {
@@ -5814,15 +5988,24 @@ pub async fn run_collector_shared(
         }
     });
 
-    // 2. Sync dialog folders FIRST so synced dialogs and recomputed folder_tags are immediately accurate
+    // 2. Sync dialog folders FIRST (bounded timeout + session cancel so VPN flap never hangs)
     let mut fetched_folders = Vec::new();
-    match client.invoke(&tl::functions::messages::GetDialogFilters {}).await {
-        Ok(tl::enums::messages::DialogFilters::Filters(df)) => {
+    let folders_rpc = tokio::select! {
+        _ = shutdown_rx.changed() => return Ok(()),
+        res = tokio::time::timeout(
+            Duration::from_secs(6),
+            client.invoke(&tl::functions::messages::GetDialogFilters {}),
+        ) => res,
+    };
+    match folders_rpc {
+        Ok(Ok(tl::enums::messages::DialogFilters::Filters(df))) => {
             fetched_folders = extract_tl_dialog_folders(df.filters, me_user_id);
-            {
+            if ctx.is_current_epoch() {
                 let mut proc = state.lock_processor();
-                if let Err(e) = proc.vault_mut().replace_folders(&fetched_folders) {
-                    tracing::warn!("Failed to replace dialog folders on startup: {e}");
+                if ctx.is_current_epoch() {
+                    if let Err(e) = proc.vault_mut().replace_folders(&fetched_folders) {
+                        tracing::warn!("Failed to replace dialog folders on startup: {e}");
+                    }
                 }
             }
             tracing::info!(
@@ -5830,8 +6013,11 @@ pub async fn run_collector_shared(
                 fetched_folders.len()
             );
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             tracing::warn!("Could not fetch dialog filters on start: {e}");
+        }
+        Err(_) => {
+            tracing::warn!("GetDialogFilters timed out (6s) on startup; continuing");
         }
     }
 
@@ -5867,21 +6053,25 @@ pub async fn run_collector_shared(
     });
 
     // 4. Broadcast initial state update events to immediately refresh UI
-    if let Some(slot) = active_slot {
-        let _ = state.events_tx.send(DaemonPushEvent::AccountSwitched(slot));
-    }
-    if !fetched_folders.is_empty() {
-        let _ = state
-            .events_tx
-            .send(DaemonPushEvent::FoldersUpdated(fetched_folders));
+    if ctx.is_current_epoch() {
+        if let Some(slot) = active_slot {
+            let _ = state.events_tx.send(DaemonPushEvent::AccountSwitched(slot));
+        }
+        if !fetched_folders.is_empty() {
+            let _ = state
+                .events_tx
+                .send(DaemonPushEvent::FoldersUpdated(fetched_folders));
+        }
     }
 
-    // 5. Stream real-time updates: first cold boot uses catch_up: false so stale session pts
-    // never replays thousands of ancient messages; subsequent reconnects within this daemon
-    // process use catch_up: true to recover missed messages during VPN/network drops.
-    static HAS_CONNECTED_ONCE: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-    let should_catch_up = HAS_CONNECTED_ONCE.swap(true, Ordering::SeqCst);
+    // 5. Stream real-time updates: per-account catch_up (cold boot false, reconnect for same account true)
+    let should_catch_up = {
+        let mut set = state
+            .connected_accounts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        !set.insert(active_account_id.clone())
+    };
     let mut updates_stream = tokio::time::timeout(
         Duration::from_secs(8),
         client.stream_updates(updates, UpdatesConfiguration { catch_up: should_catch_up }),
@@ -5891,10 +6081,14 @@ pub async fn run_collector_shared(
     .map_err(|e| anyhow!("{e}"))?;
     let _ = tokio::time::timeout(Duration::from_secs(5), updates_stream.sync_update_state()).await;
 
+    if !ctx.is_current_epoch() || *shutdown_rx.borrow() {
+        return Ok(());
+    }
     // Publish outbound_tx and telegram_connected ONLY once updates_stream is ready
     // so IPC handlers never block on a full channel during startup RPCs.
     *state.lock_outbound() = Some(outbound_tx);
     state.telegram_connected.store(true, Ordering::SeqCst);
+    state.outbound_ready_notify.notify_waiters();
     let _ = state
         .events_tx
         .send(DaemonPushEvent::ConnectionStatusChanged {
@@ -7760,11 +7954,20 @@ async fn fetch_chat_pinned_messages(
 }
 
 fn record_and_broadcast_sent(ctx: &MtprotoCtx, msg_record: &MessageRecord) {
+    if !ctx.is_current_epoch() {
+        return;
+    }
     let updated_chat = {
         let mut proc = ctx.state.lock_processor();
+        if !ctx.is_current_epoch() {
+            return;
+        }
         let _ = proc.handle_event(IncomingEvent::NewMessage(msg_record.clone()));
         proc.vault().get_chat(msg_record.chat_id).ok().flatten()
     };
+    if !ctx.is_current_epoch() {
+        return;
+    }
     let _ = ctx
         .state
         .events_tx
@@ -8150,54 +8353,62 @@ async fn handle_outbound_command(
         } => {
             let c = ctx.clone();
             tokio::spawn(async move {
-                let res = match resolve_peer_ref(&c, chat_id).await {
-                    Some(peer) => {
-                        let (clean_text, md_entities) = parse_markdown_to_mtproto_entities(&text);
-                        let mut input = if md_entities.is_empty() {
-                            InputMessage::new().text(text.clone())
-                        } else {
-                            InputMessage::new()
-                                .text(clean_text.clone())
-                                .fmt_entities(md_entities.clone())
-                        };
-                        if let Some(r_id) = reply_to_msg_id {
-                            input = input.reply_to(Some(r_id as i32));
-                        }
-                        match c.client.send_message(peer, input).await {
-                            Ok(sent_msg) => {
-                                let stored_text = if md_entities.is_empty() { text } else { clean_text };
-                                let msg_record = MessageRecord {
-                                    chat_id,
-                                    message_id: sent_msg.id() as i64,
-                                    sender_id: Some(c.me_user_id),
-                                    sender_name: sent_msg
-                                        .sender()
-                                        .and_then(|s| s.name())
-                                        .map(|n| n.to_string()),
-                                    text: stored_text,
-                                    entities: parse_tl_entities(sent_msg.fmt_entities()),
-                                    reply_to_msg_id,
-                                    sent_at: sent_msg.date().as_second(),
-                                    edited_at: None,
-                                    is_outgoing: true,
-                                    is_deleted: false,
-                                    deleted_at: None,
-                                    has_media: false,
-                                    media_kind: None,
-                                    media_file_name: None,
-                                    ..Default::default()
-                                };
-                                record_and_broadcast_sent(&c, &msg_record);
-                                maybe_send_read_after_reply(&c, chat_id).await;
-                                maybe_force_offline_in_ghost(&c).await;
-                                Ok(msg_record)
-                            }
-                            Err(e) => Err(anyhow!("MTProto send_message failed: {e}")),
-                        }
+                let mut reply = reply;
+                let work = async {
+                    let peer = resolve_peer_ref(&c, chat_id)
+                        .await
+                        .ok_or_else(|| anyhow!("Peer for chat_id {} not found", chat_id))?;
+                    let (clean_text, md_entities) = parse_markdown_to_mtproto_entities(&text);
+                    let mut input = if md_entities.is_empty() {
+                        InputMessage::new().text(text.clone())
+                    } else {
+                        InputMessage::new()
+                            .text(clean_text.clone())
+                            .fmt_entities(md_entities.clone())
+                    };
+                    if let Some(r_id) = reply_to_msg_id {
+                        input = input.reply_to(Some(r_id as i32));
                     }
-                    None => Err(anyhow!("Peer for chat_id {} not found", chat_id)),
+                    let sent_msg = tokio::time::timeout(
+                        Duration::from_secs(18),
+                        c.client.send_message(peer, input),
+                    )
+                    .await
+                    .map_err(|_| anyhow!("MTProto send_message timed out (18s)"))?
+                    .map_err(|e| anyhow!("MTProto send_message failed: {e}"))?;
+                    let stored_text = if md_entities.is_empty() { text } else { clean_text };
+                    let msg_record = MessageRecord {
+                        chat_id,
+                        message_id: sent_msg.id() as i64,
+                        sender_id: Some(c.me_user_id),
+                        sender_name: sent_msg
+                            .sender()
+                            .and_then(|s| s.name())
+                            .map(|n| n.to_string()),
+                        text: stored_text,
+                        entities: parse_tl_entities(sent_msg.fmt_entities()),
+                        reply_to_msg_id,
+                        sent_at: sent_msg.date().as_second(),
+                        edited_at: None,
+                        is_outgoing: true,
+                        is_deleted: false,
+                        deleted_at: None,
+                        has_media: false,
+                        media_kind: None,
+                        media_file_name: None,
+                        ..Default::default()
+                    };
+                    record_and_broadcast_sent(&c, &msg_record);
+                    maybe_send_read_after_reply(&c, chat_id).await;
+                    maybe_force_offline_in_ghost(&c).await;
+                    Ok(msg_record)
                 };
-                let _ = reply.send(res);
+                tokio::select! {
+                    _ = reply.closed() => {}
+                    res = work => {
+                        let _ = reply.send(res);
+                    }
+                }
             });
         }
         crate::outbound::OutboundCommand::SendVoice {
@@ -10112,6 +10323,7 @@ async fn handle_outbound_command(
                         record_and_broadcast_sent(&c, &rec);
                         out.push(rec);
                     }
+                    maybe_force_offline_in_ghost(&c).await;
                     Ok(out)
                 }
                 .await;
@@ -10146,6 +10358,7 @@ async fn handle_outbound_command(
                         message_id,
                         unpinned: unpin,
                     });
+                    maybe_force_offline_in_ghost(&c).await;
                     Ok(())
                 }
                 .await;
@@ -13715,7 +13928,17 @@ fn build_catalog_sticker_item(
         .filter(|s| !s.trim().is_empty())
         .or(info.sticker_emoji.clone())
         .unwrap_or_else(|| "✨".to_string());
-    let is_premium = is_emoji_mode && custom_attr.as_ref().is_none_or(|(_, prem, _)| *prem);
+    let has_premium_effect = doc.video_thumbs.as_ref().is_some_and(|vts| {
+        vts.iter().any(|vt| match vt {
+            tl::enums::VideoSize::Size(vs) => vs.r#type == "f",
+            _ => false,
+        })
+    });
+    let is_premium = if is_emoji_mode {
+        custom_attr.as_ref().is_none_or(|(_, prem, _)| *prem)
+    } else {
+        has_premium_effect
+    };
     let text_color = set_text_color || custom_attr.as_ref().is_some_and(|(_, _, tc)| *tc);
     let ext = if mime_low.contains("tgsticker") {
         "tgs".to_string()
@@ -13894,8 +14117,8 @@ async fn search_inline_gifs(c: &MtprotoCtx, query: &str, limit: usize) -> Vec<Gi
 
 async fn fetch_and_cache_sticker_catalog(c: &MtprotoCtx) -> Result<StickerCatalogResponse> {
     let effective_premium = {
-        let proc = c.state.lock_processor();
-        proc.settings().theme.local_telegram_premium
+        let acc = c.state.lock_accounts();
+        acc.active_account().is_premium
     };
 
     let (
@@ -15754,5 +15977,28 @@ mod tests {
         assert_eq!(code, Some("SRP_ID_INVALID"));
         assert_eq!(wait, None);
         assert!(msg.contains("2FA"));
+    }
+
+    #[test]
+    fn test_step45_parse_markdown_custom_emoji_utf16() {
+        let (clean, ents) = parse_markdown_to_mtproto_entities("🔥 [⚡](tg://emoji?id=5368324170671202286) **ok**");
+        assert_eq!(clean, "🔥 ⚡ ok");
+        assert_eq!(ents.len(), 2);
+        match &ents[0] {
+            tl::enums::MessageEntity::CustomEmoji(ce) => {
+                // "🔥 " is 2 UTF-16 code units + 1 space = 3
+                assert_eq!(ce.offset, 3);
+                assert_eq!(ce.length, 1);
+                assert_eq!(ce.document_id, 5368324170671202286);
+            }
+            other => panic!("Expected CustomEmoji, got {other:?}"),
+        }
+        match &ents[1] {
+            tl::enums::MessageEntity::Bold(b) => {
+                assert_eq!(b.offset, 5);
+                assert_eq!(b.length, 2);
+            }
+            other => panic!("Expected Bold, got {other:?}"),
+        }
     }
 }

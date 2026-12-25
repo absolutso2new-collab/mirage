@@ -277,9 +277,18 @@ fn main() -> anyhow::Result<()> {
                                 if !trim_state.has_active_calls.load(std::sync::atomic::Ordering::Acquire) {
                                     let st = trim_state.clone();
                                     let _ = tokio::task::spawn_blocking(move || {
+                                        let now_unix = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .unwrap_or_default()
+                                            .as_secs() as i64;
                                         {
-                                            let guard = st.lock_processor();
-                                            guard.vault().shrink_idle_memory_passive();
+                                            let mut guard = st.lock_processor();
+                                            let _ = guard.vault_mut().prune_stale_caches(now_unix);
+                                            if st.active_sse_clients.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                                                guard.vault().wal_checkpoint_truncate();
+                                            } else {
+                                                guard.vault().shrink_idle_memory_passive();
+                                            }
                                         }
                                         if st.active_sse_clients.load(std::sync::atomic::Ordering::Relaxed) == 0
                                             && memory::get_working_set_bytes() > 96 * 1024 * 1024
@@ -336,9 +345,7 @@ fn main() -> anyhow::Result<()> {
                                     .filter(|s| !s.is_empty())
                                     .map(str::to_string)
                             };
-                            if let Some(proxy) = settings_proxy {
-                                loop_config.proxy_url = Some(proxy);
-                            }
+                            loop_config.proxy_url = settings_proxy;
                             let active_session = {
                                 let acc_guard = collector_state.lock_accounts();
                                 let active = acc_guard.active_account();
@@ -382,6 +389,9 @@ fn main() -> anyhow::Result<()> {
                         tokio::select! {
                             _ = tokio::time::sleep(sleep_dur) => {}
                             _ = collector_state.auth_notify.notified() => {
+                                backoff_secs = 1;
+                            }
+                            _ = collector_state.reconnect_notify.notified() => {
                                 backoff_secs = 1;
                             }
                             _ = collector_shutdown.changed() => {
@@ -485,9 +495,18 @@ fn main() -> anyhow::Result<()> {
                                 if !trim_state.has_active_calls.load(std::sync::atomic::Ordering::Acquire) {
                                     let st = trim_state.clone();
                                     let _ = tokio::task::spawn_blocking(move || {
+                                        let now_unix = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .unwrap_or_default()
+                                            .as_secs() as i64;
                                         {
-                                            let guard = st.lock_processor();
-                                            guard.vault().shrink_idle_memory_passive();
+                                            let mut guard = st.lock_processor();
+                                            let _ = guard.vault_mut().prune_stale_caches(now_unix);
+                                            if st.active_sse_clients.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                                                guard.vault().wal_checkpoint_truncate();
+                                            } else {
+                                                guard.vault().shrink_idle_memory_passive();
+                                            }
                                         }
                                         if st.active_sse_clients.load(std::sync::atomic::Ordering::Relaxed) == 0
                                             && memory::get_working_set_bytes() > 96 * 1024 * 1024
@@ -535,9 +554,7 @@ fn main() -> anyhow::Result<()> {
                                     .filter(|s| !s.is_empty())
                                     .map(str::to_string)
                             };
-                            if let Some(proxy) = settings_proxy {
-                                c_config.proxy_url = Some(proxy);
-                            }
+                            c_config.proxy_url = settings_proxy;
                             let active_session = {
                                 let acc_guard = c_state.lock_accounts();
                                 let active = acc_guard.active_account();
@@ -600,7 +617,10 @@ fn main() -> anyhow::Result<()> {
                         tokio::select! {
                             _ = tokio::time::sleep(sleep_dur) => {}
                             _ = c_state.auth_notify.notified() => {
-                                backoff_secs = 2;
+                                backoff_secs = 1;
+                            }
+                            _ = c_state.reconnect_notify.notified() => {
+                                backoff_secs = 1;
                             }
                             _ = c_rx.changed() => {
                                 if *c_rx.borrow() {
@@ -1905,13 +1925,28 @@ mod tests {
         assert!(!resp1.delivered_to_telegram);
         assert!(!resp1.used_local_premium_fallback);
 
-        // 2. Send message with custom_emoji_ids
+        // 2. Non-premium account MUST be rejected (403 Forbidden) when sending custom_emoji_ids
         let send_req2 = SendMessageRequest {
             text: "Check this custom emoji:".to_string(),
             reply_to_msg_id: Some(resp1.message.message_id),
             custom_emoji_ids: Some(vec![5312345]),
             sticker_document_id: None,
         };
+        let req2_non_prem = Request::builder().header("Host", "127.0.0.1:17420")
+            .method("POST")
+            .uri("/api/chats/12345/messages")
+            .header("X-Mirage-Token", &token)
+            .header("Content-Type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&send_req2).unwrap()))
+            .unwrap();
+        let res2_non_prem = app.clone().oneshot(req2_non_prem).await.unwrap();
+        assert_eq!(res2_non_prem.status(), StatusCode::FORBIDDEN);
+
+        // 2b. Premium account is allowed to send custom_emoji_ids
+        {
+            let mut acc = state.lock_accounts();
+            let _ = acc.update_active_profile("Premium User".to_string(), None, None, 777, true);
+        }
         let req2 = Request::builder().header("Host", "127.0.0.1:17420")
             .method("POST")
             .uri("/api/chats/12345/messages")
@@ -1923,7 +1958,7 @@ mod tests {
         assert_eq!(res2.status(), StatusCode::OK);
         let body2 = res2.into_body().collect().await.unwrap().to_bytes();
         let resp2: SendMessageResponse = serde_json::from_slice(&body2).unwrap();
-        assert!(resp2.used_local_premium_fallback);
+        assert!(!resp2.used_local_premium_fallback);
         assert!(resp2.message.text.contains("tg://emoji?id=5312345"));
         assert_eq!(resp2.message.reply_to_msg_id, Some(resp1.message.message_id));
 

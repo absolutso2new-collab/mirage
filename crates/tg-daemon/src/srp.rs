@@ -89,7 +89,10 @@ fn rem_euclid_big(val: BigInt, modulus: &BigInt) -> BigInt {
 }
 
 pub fn check_p_len_and_g(p: &[u8], g: i32) -> bool {
-    p.len() == 256 && (p[0] & 0x80) != 0 && (p[255] & 1) == 1 && (2..=7).contains(&g)
+    if p.len() != 256 || (p[0] & 0x80) == 0 || (p[255] & 1) == 0 || !(2..=7).contains(&g) {
+        return false;
+    }
+    crate::calls::validate_dh_config(g, p).is_ok()
 }
 
 pub fn calculate_srp_m1_ga(
@@ -103,6 +106,9 @@ pub fn calculate_srp_m1_ga(
 ) -> Result<([u8; 32], [u8; 256])> {
     if !check_p_len_and_g(p, g) {
         return Err(anyhow!("Invalid SRP p/g parameters from Telegram"));
+    }
+    if g_b.is_empty() || g_b.len() > 256 {
+        return Err(anyhow!("Invalid SRP g_b length: {}", g_b.len()));
     }
 
     let big_p = BigInt::from_bytes_be(Sign::Plus, p);
@@ -126,6 +132,9 @@ pub fn calculate_srp_m1_ga(
     let big_k = BigInt::from_bytes_be(Sign::Plus, &k);
 
     let g_a_big = big_g.modpow(&big_a, &big_p);
+    if g_a_big <= BigInt::from(0u32) || g_a_big >= big_p {
+        return Err(anyhow!("Invalid SRP g_a out of range"));
+    }
     let g_a = pad_to_256(&g_a_big.to_bytes_be().1);
 
     let u = sha256_bytes(&[&g_a, &g_b_pad]);

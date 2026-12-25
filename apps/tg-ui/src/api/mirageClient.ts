@@ -173,11 +173,11 @@ export async function resolveIpcConnection(): Promise<IpcConnectionInfo | null> 
     console.debug('Tauri invoke get_ipc_connection skipped or failed:', err);
   }
 
-  // 2. Try window.location.search (?port=...&token=...)
+  // 2. Try window.location.search (?port=...&token=...) ONLY in non-Tauri dev environments
   const isTauriEnv =
     typeof window !== 'undefined' &&
     ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
-  if (typeof window !== 'undefined' && window.location) {
+  if (!isTauriEnv && typeof window !== 'undefined' && window.location) {
     const params = new URLSearchParams(window.location.search);
     const portStr = params.get('port');
     const token = params.get('token');
@@ -192,26 +192,8 @@ export async function resolveIpcConnection(): Promise<IpcConnectionInfo | null> 
           cleanUrl.searchParams.delete('token');
           window.history.replaceState(null, '', cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
         } catch (_) {}
-        if (!isTauriEnv) {
-          try {
-            localStorage.setItem('mirage_ipc', JSON.stringify(info));
-          } catch (_) {}
-        }
         return info;
       }
-    }
-
-    // 3. Try localStorage (non-Tauri fallback)
-    if (!isTauriEnv) {
-      try {
-        const cached = localStorage.getItem('mirage_ipc');
-        if (cached) {
-          const parsed = JSON.parse(cached) as IpcConnectionInfo;
-          if (parsed && (parsed.host === '127.0.0.1' || parsed.host === 'localhost')) {
-            return parsed;
-          }
-        }
-      } catch (_) {}
     }
   }
 
@@ -242,7 +224,11 @@ export class MirageApiClient {
   private token: string;
 
   constructor(conn: IpcConnectionInfo) {
-    this.baseUrl = `http://${conn.host}:${conn.port}`;
+    const safeHost =
+      conn.host === '127.0.0.1' || conn.host === 'localhost' || conn.host === '[::1]'
+        ? conn.host
+        : '127.0.0.1';
+    this.baseUrl = `http://${safeHost}:${conn.port}`;
     this.token = conn.token;
     setMediaAuth(this.baseUrl, this.token);
   }

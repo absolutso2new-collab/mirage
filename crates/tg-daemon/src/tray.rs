@@ -155,21 +155,11 @@ fn find_and_show_mirage_window() -> bool {
         } else {
             String::new()
         };
-        if title == "Mirage Notification" {
+        if title == "Mirage Notification" || !title.starts_with("Mirage") {
             return 1;
         }
-        let is_mirage_title = title.starts_with("Mirage");
-        match state.best {
-            None => state.best = Some((hwnd, pid, is_mirage_title)),
-            Some((_, _, best_title)) if !best_title && is_mirage_title => {
-                state.best = Some((hwnd, pid, true));
-            }
-            _ => {}
-        }
-        if is_mirage_title {
-            return 0;
-        }
-        1
+        state.best = Some((hwnd, pid, true));
+        0
     }
 
     let mut search = SearchState {
@@ -436,8 +426,10 @@ pub fn run_tray_loop(
                         .send(tg_core::ipc::DaemonPushEvent::SettingsUpdated(safe_settings));
                     if let Some(tx) = state.clone_outbound() {
                         let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+                        let force_offline = !crate::interceptor::GhostPolicy::should_send_online(&updated_settings)
+                            || state.active_sse_clients.load(std::sync::atomic::Ordering::Relaxed) == 0;
                         let _ = tx.try_send(crate::outbound::OutboundCommand::UpdateOnlineStatus {
-                            offline: updated_settings.ghost.hide_online_status,
+                            offline: force_offline,
                             reply: reply_tx,
                         });
                     }

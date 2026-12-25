@@ -222,18 +222,26 @@ const FormattedTextInner: React.FC<FormattedTextProps> = ({
 
   const renderAtom = (seg: AtomSegment): React.ReactNode => {
     const ce = seg.active.find((e) => e.kind === 'custom_emoji' && e.custom_emoji_id_str);
+    // Skip trailing sub-slices of an already-rendered custom emoji if split by another entity
+    if (ce && seg.start > ce._start) {
+      return null;
+    }
+
+    const activeSet = new Set(seg.active.map((e) => e.kind));
+    let node: React.ReactNode;
     if (ce && ce.custom_emoji_id_str && apiClient && seg.start === ce._start) {
-      return (
+      const fullEmoji = text.slice(ce._start, ce._end) || seg.slice;
+      node = (
         <span
           key={`${seg.key}_ce`}
           style={{ display: 'inline-flex', verticalAlign: 'text-bottom', margin: '0 1px' }}
-          title={seg.slice}
+          title={fullEmoji}
         >
           <StickerPlayer
             src={apiClient.getDocumentUrl(ce.custom_emoji_id_str)}
             fallbackSrc={apiClient.getDocumentThumbUrl(ce.custom_emoji_id_str)}
             format="auto"
-            emoji={seg.slice}
+            emoji={fullEmoji}
             size={19}
             lazy
             hoverPlay
@@ -241,16 +249,12 @@ const FormattedTextInner: React.FC<FormattedTextProps> = ({
           />
         </span>
       );
+    } else {
+      node =
+        activeSet.has('code') || activeSet.has('pre')
+          ? seg.slice
+          : renderTextWithAppleEmojis(seg.slice, undefined, `${seg.key}_ae`);
     }
-    // Skip trailing sub-slices of an already-rendered custom emoji if split by another entity
-    if (ce && seg.start > ce._start) {
-      return null;
-    }
-
-    const activeSet = new Set(seg.active.map((e) => e.kind));
-    let node: React.ReactNode = activeSet.has('code')
-      ? seg.slice
-      : renderTextWithAppleEmojis(seg.slice, undefined, `${seg.key}_ae`);
 
     if (activeSet.has('code')) {
       node = <code className="ios-rt-code">{node}</code>;

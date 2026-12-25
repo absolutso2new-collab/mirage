@@ -1474,93 +1474,97 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </button>
                 </div>
               )}
+              <div className="stg-grid-2" style={{ marginTop: 10 }}>
+                <div>
+                  <div className="stg-slider-head">
+                    <span className="stg-row-title">Размытие обоев</span>
+                    <span className="stg-val-pill">{draft.theme.wallpaper_blur ?? 0} px</span>
+                  </div>
+                  <GlassSlider
+                    min={0}
+                    max={32}
+                    step={2}
+                    value={draft.theme.wallpaper_blur ?? 0}
+                    onChange={(v) => updateTheme({ wallpaper_blur: v }, 'debounced')}
+                  />
+                </div>
+                <div>
+                  <div className="stg-slider-head">
+                    <span className="stg-row-title">Затемнение обоев</span>
+                    <span className="stg-val-pill">
+                      {Math.round((draft.theme.wallpaper_dim ?? 0.35) * 100)}%
+                    </span>
+                  </div>
+                  <GlassSlider
+                    min={0}
+                    max={0.85}
+                    step={0.05}
+                    value={draft.theme.wallpaper_dim ?? 0.35}
+                    onChange={(v) => updateTheme({ wallpaper_dim: v }, 'debounced')}
+                  />
+                </div>
+              </div>
             </div>
           </section>
 
           <section className="stg-card" aria-labelledby={`${baseId}-glass`}>
             <div className="stg-card-head">
               <div>
-                <h3 id={`${baseId}-glass`} className="stg-card-title">Геометрия и типографика</h3>
-                <p className="stg-card-desc">Пропорции Liquid Glass, скругление пузырей и шрифт</p>
+                <h3 id={`${baseId}-glass`} className="stg-card-title">Интерфейс и типографика</h3>
+                <p className="stg-card-desc">Скругление пузырей, аватарки, масштаб и шрифт</p>
               </div>
             </div>
 
-            <div className="stg-row stg-row-col">
-              <div className="stg-slider-head">
-                <span className="stg-row-title">Размытие обоев и стекла</span>
-                <span className="stg-val-pill">{draft.theme.blur_radius} px</span>
+            <div className="stg-card-body">
+              <div className="stg-grid-2">
+                <div>
+                  <div className="stg-slider-head">
+                    <span className="stg-row-title">Скругление пузырей</span>
+                    <span className="stg-val-pill">{draft.theme.bubble_radius} px</span>
+                  </div>
+                  <GlassSlider
+                    min={6}
+                    max={24}
+                    step={1}
+                    value={draft.theme.bubble_radius}
+                    onChange={(v) => updateTheme({ bubble_radius: v }, 'debounced')}
+                  />
+                </div>
+                <div>
+                  <div className="stg-slider-head">
+                    <span className="stg-row-title">Форма аватарок</span>
+                    <span className="stg-val-pill">{draft.theme.avatar_radius}%</span>
+                  </div>
+                  <GlassSlider
+                    min={14}
+                    max={50}
+                    step={2}
+                    value={draft.theme.avatar_radius}
+                    onChange={(v) => updateTheme({ avatar_radius: v }, 'debounced')}
+                  />
+                </div>
               </div>
-              <GlassSlider
-                min={0}
-                max={32}
-                step={2}
-                value={draft.theme.blur_radius}
-                onChange={(v) => updateTheme({ blur_radius: v, wallpaper_blur: v }, 'debounced')}
-              />
-            </div>
-
-            <div className="stg-row stg-row-col">
-              <div className="stg-slider-head">
-                <span className="stg-row-title">Плотность панелей</span>
-                <span className="stg-val-pill">{Math.round(draft.theme.opacity * 100)}%</span>
-              </div>
-              <GlassSlider
-                min={0.55}
-                max={1.0}
-                step={0.05}
-                value={draft.theme.opacity}
-                onChange={(v) => updateTheme({ opacity: v }, 'debounced')}
-              />
-            </div>
-
-            <div className="stg-row stg-row-col">
-              <div className="stg-slider-head">
-                <span className="stg-row-title">Затемнение обоев чата</span>
-                <span className="stg-val-pill">
-                  {Math.round((draft.theme.wallpaper_dim ?? 0.35) * 100)}%
-                </span>
-              </div>
-              <GlassSlider
-                min={0}
-                max={0.85}
-                step={0.05}
-                value={draft.theme.wallpaper_dim ?? 0.35}
-                onChange={(v) => updateTheme({ wallpaper_dim: v }, 'debounced')}
-              />
-            </div>
-
-            <div className="stg-row stg-row-col">
-              <div className="stg-slider-head">
-                <span className="stg-row-title">Скругление пузырей сообщений</span>
-                <span className="stg-val-pill">{draft.theme.bubble_radius} px</span>
-              </div>
-              <GlassSlider
-                min={6}
-                max={24}
-                step={1}
-                value={draft.theme.bubble_radius}
-                onChange={(v) => updateTheme({ bubble_radius: v }, 'debounced')}
-              />
-            </div>
-
-            <div className="stg-row stg-row-col">
-              <div className="stg-slider-head">
-                <span className="stg-row-title">Форма аватарок</span>
-                <span className="stg-val-pill">{draft.theme.avatar_radius}%</span>
-              </div>
-              <GlassSlider
-                min={14}
-                max={50}
-                step={2}
-                value={draft.theme.avatar_radius}
-                onChange={(v) => updateTheme({ avatar_radius: v }, 'debounced')}
-              />
             </div>
 
             <div className="stg-row stg-row-col">
               <div className="stg-slider-head">
                 <span className="stg-row-title">Масштаб интерфейса</span>
-                <span className="stg-val-pill">{pendingScalePct}%</span>
+                <div className="stg-scale-chips" style={{ marginTop: 0 }}>
+                  {[90, 100, 110, 120].map((pct) => (
+                    <button
+                      key={pct}
+                      type="button"
+                      className={`stg-filter-chip ${pendingScalePct === pct ? 'is-active' : ''}`}
+                      onClick={() => {
+                        setPendingScalePct(pct);
+                        updateTheme({ ui_scale_percent: pct });
+                      }}
+                    >
+                      {pct}%
+                    </button>
+                  ))}
+                  <span className="stg-val-pill">{pendingScalePct}%</span>
+                </div>
               </div>
               <GlassSlider
                 min={85}
@@ -1570,21 +1574,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 onChange={(v) => setPendingScalePct(v)}
                 onCommit={(v) => updateTheme({ ui_scale_percent: v })}
               />
-              <div className="stg-scale-chips">
-                {[90, 100, 110, 120].map((pct) => (
-                  <button
-                    key={pct}
-                    type="button"
-                    className={`stg-filter-chip ${pendingScalePct === pct ? 'is-active' : ''}`}
-                    onClick={() => {
-                      setPendingScalePct(pct);
-                      updateTheme({ ui_scale_percent: pct });
-                    }}
-                  >
-                    {pct}%
-                  </button>
-                ))}
-              </div>
             </div>
 
             <div className="stg-row">
@@ -1630,11 +1619,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 key: 'show_seconds_in_time' as const,
                 title: 'Показывать секунды во времени сообщений (ЧЧ:ММ:СС)',
                 checked: draft.theme.show_seconds_in_time,
-              },
-              {
-                key: 'local_telegram_premium' as const,
-                title: 'Локальный Telegram Premium (эмодзи-теги)',
-                checked: draft.theme.local_telegram_premium,
               },
             ].map((item) => (
               <div key={item.key} className="stg-row">
@@ -2649,7 +2633,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               { key: 'dont_listen_voice' as const, label: 'Не отмечать ГС и кружочки прослушанными' },
               { key: 'hide_online_status' as const, label: 'Скрывать статус «В сети»' },
               { key: 'hide_typing' as const, label: 'Скрывать индикатор набора текста' },
-              { key: 'hide_story_views' as const, label: 'Анонимный просмотр историй' },
               { key: 'send_read_after_reply' as const, label: 'Отмечать прочитанным после отправки ответа' },
             ].map((item) => (
               <div key={item.key} className="stg-row">
@@ -2722,17 +2705,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <section className="stg-card" aria-labelledby={`${baseId}-other-mods`}>
             <div className="stg-card-head">
               <div>
-                <h3 id={`${baseId}-other-mods`} className="stg-card-title">Другое</h3>
-                <p className="stg-card-desc">Дополнительные локальные возможности клиента и фильтрация</p>
+                <h3 id={`${baseId}-other-mods`} className="stg-card-title">Фильтрация текста</h3>
+                <p className="stg-card-desc">Защита отображения чатов от искажённых символов</p>
               </div>
-            </div>
-            <div className="stg-row">
-              <span className="stg-row-title">Локальный Telegram Premium</span>
-              <GlassSwitch
-                checked={draft.theme.local_telegram_premium}
-                ariaLabel="Локальный Telegram Premium"
-                onChange={(v) => updateTheme({ local_telegram_premium: v })}
-              />
             </div>
             <div className="stg-row">
               <span className="stg-row-title">Фильтровать Zalgo-символы в сообщениях</span>
@@ -4189,10 +4164,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div className="stg-stack">
           <section className="stg-card stg-about-hero" aria-label="О клиенте Mirage">
             <div className="stg-about-logo">M</div>
-            <div className="stg-about-name">Mirage Desktop v{status?.version || '1.0.0'}</div>
+            <div className="stg-about-name">Mirage Desktop v{status?.version || '1.0.1'}</div>
             <p className="stg-about-desc">
-              Высокопроизводительный Telegram-клиент на чистом Rust (grammers MTProto Layer 233 +
-              SQLite FTS5 Vault + Xiph RNNoise) и Tauri v2 Liquid Glass.
+              Быстрый нативный Telegram-клиент на чистом Rust (grammers MTProto Layer 233 +
+              SQLite FTS5 Vault + Xiph RNNoise) и Tauri v2.
             </p>
             <div className="stg-about-pills">
               <span className="stg-pill">MTProto Layer 233</span>

@@ -378,12 +378,13 @@ const TopMusicPlayerInner: React.FC<TopMusicPlayerProps> = ({
         detail !== track.url &&
         detail !== el?.src &&
         detail !== el?.currentSrc &&
-        el &&
-        !el.paused
+        el
       ) {
+        playSeqRef.current += 1;
         el.pause();
         setIsPlaying(false);
-        globalAudioStore.patchState({ isPlaying: false });
+        setIsBuffering(false);
+        globalAudioStore.patchState({ isPlaying: false, isBuffering: false });
       }
     };
     window.addEventListener('mirage:audio-play', onExternalAudioPlay);
@@ -397,7 +398,7 @@ const TopMusicPlayerInner: React.FC<TopMusicPlayerProps> = ({
     scrubbingRef.current = false;
     wasPlayingBeforeScrubRef.current = false;
     setScrubbing(false);
-    setScrubTime(0);
+    setScrubTime(null);
     if (!track) {
       if (audioRef.current) {
         audioRef.current.pause();

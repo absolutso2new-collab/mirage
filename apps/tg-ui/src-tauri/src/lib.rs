@@ -179,6 +179,60 @@ pub mod commands {
             return None;
         }
 
+        if parts.len() == 2 && (parts[0] == "doc_thumb" || parts[0] == "doc") {
+            let doc_id = parts[1];
+            if doc_id.is_empty() || !doc_id.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                return None;
+            }
+            if parts[0] == "doc_thumb" {
+                let thumbs_dir = cache_dir.join("doc_thumbs");
+                for (ext, mime) in [("webp", "image/webp"), ("jpg", "image/jpeg"), ("png", "image/png")] {
+                    let cand = thumbs_dir.join(format!("{doc_id}.{ext}"));
+                    if let Ok(meta) = std::fs::metadata(&cand) {
+                        if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_STATIC_CACHE_BYTES {
+                            return Some(ResolvedCacheTarget::DiskFile(cand, mime, etag_from_meta(&meta)));
+                        }
+                    }
+                }
+                return None;
+            }
+            let json_path = cache_dir.join("lottie").join(format!("{doc_id}.json"));
+            if let Ok(meta) = std::fs::metadata(&json_path) {
+                if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_STATIC_CACHE_BYTES {
+                    return Some(ResolvedCacheTarget::DiskFile(
+                        json_path,
+                        "application/json",
+                        etag_from_meta(&meta),
+                    ));
+                }
+            }
+            let docs_dir = cache_dir.join("docs");
+            let tgs_path = docs_dir.join(format!("{doc_id}.tgs"));
+            if let Ok(meta) = std::fs::metadata(&tgs_path) {
+                if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_STATIC_CACHE_BYTES {
+                    return Some(ResolvedCacheTarget::LottieTgs(
+                        tgs_path,
+                        json_path,
+                        etag_from_meta(&meta),
+                    ));
+                }
+            }
+            for (ext, mime) in [
+                ("webm", "video/webm"),
+                ("webp", "image/webp"),
+                ("gif", "image/gif"),
+                ("mp4", "video/mp4"),
+            ] {
+                let cand = docs_dir.join(format!("{doc_id}.{ext}"));
+                if let Ok(meta) = std::fs::metadata(&cand) {
+                    if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_STATIC_CACHE_BYTES {
+                        return Some(ResolvedCacheTarget::DiskFile(cand, mime, etag_from_meta(&meta)));
+                    }
+                }
+            }
+            return None;
+        }
+
         if parts.len() != 2 {
             return None;
         }
@@ -306,8 +360,10 @@ pub mod commands {
     fn allowed_reveal_roots() -> Vec<PathBuf> {
         let mut roots = Vec::new();
         if let Some(data_dir) = resolve_data_dir() {
-            if let Ok(c) = std::fs::canonicalize(&data_dir) {
-                roots.push(c);
+            for sub in ["exports", "media_vault", "cache"] {
+                if let Ok(c) = std::fs::canonicalize(data_dir.join(sub)) {
+                    roots.push(c);
+                }
             }
         }
         if let Some(profile) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
@@ -320,7 +376,26 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn reveal_path_in_explorer(path: String) -> Result<(), String> {
+    pub fn set_ui_locked_state(window: tauri::WebviewWindow, locked: bool) -> Result<(), String> {
+        if window.label() != "main" {
+            return Err("Forbidden".to_string());
+        }
+        crate::UI_IS_LOCKED.store(locked, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub fn reveal_path_in_explorer(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
+        if window.label() != "main" {
+            return Err("Forbidden".to_string());
+        }
+        reveal_path_in_explorer_inner(path)
+    }
+
+    pub(crate) fn reveal_path_in_explorer_inner(path: String) -> Result<(), String> {
+        if crate::UI_IS_LOCKED.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Application is locked".to_string());
+        }
         let trimmed = path.trim();
         if trimmed.is_empty()
             || trimmed.contains(['\r', '\n', '\0', ','])
@@ -367,7 +442,10 @@ pub mod commands {
             if clean_str.contains(',') || clean_str.starts_with(r"\\") {
                 return Err("Unsupported path character".to_string());
             }
-            let mut cmd = std::process::Command::new("explorer.exe");
+            let explorer_bin = std::env::var_os("SystemRoot")
+                .map(|sr| PathBuf::from(sr).join("explorer.exe"))
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows\explorer.exe"));
+            let mut cmd = std::process::Command::new(explorer_bin);
             if canonical.is_file() {
                 cmd.arg(format!("/select,{clean_str}"));
             } else {
@@ -520,13 +598,22 @@ pub mod commands {
                         use std::time::Duration;
                         let addr_str = format!("{}:{}", info.host, info.port);
                         if let Ok(addr) = addr_str.parse::<SocketAddr>() {
+                            if !addr.ip().is_loopback() || info.port == 0 {
+                                continue;
+                            }
                             if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
                                 return Some(info);
                             } else {
-                                // Stale file from stopped process - remove it so clean start occurs
                                 let _ = std::fs::remove_file(&path);
                             }
                         }
+                    } else if std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|e| e.as_secs() >= 2)
+                    {
+                        let _ = std::fs::remove_file(&path);
                     }
                 }
             }
@@ -545,17 +632,20 @@ pub mod commands {
         use base64::Engine;
 
         let trimmed = dir_path.trim();
-        let mut candidates = vec![
-            std::path::PathBuf::from("my_icons"),
-            std::path::PathBuf::from("../my_icons"),
-            std::path::PathBuf::from("../../my_icons"),
-            std::path::PathBuf::from("../../../my_icons"),
-        ];
+        let mut candidates = Vec::new();
         if let Ok(exe) = std::env::current_exe() {
             if let Some(p) = exe.parent() {
                 candidates.push(p.join("my_icons"));
+                #[cfg(debug_assertions)]
                 candidates.push(p.join("../../my_icons"));
             }
+        }
+        #[cfg(debug_assertions)]
+        {
+            candidates.push(std::path::PathBuf::from("my_icons"));
+            candidates.push(std::path::PathBuf::from("../my_icons"));
+            candidates.push(std::path::PathBuf::from("../../my_icons"));
+            candidates.push(std::path::PathBuf::from("../../../my_icons"));
         }
 
         let target_path = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
@@ -1182,15 +1272,15 @@ pub mod commands {
             .count();
         let msg_count = items.len().saturating_sub(call_count);
         let width_logical = 360.0;
-        let height_logical = if call_count > 0 && msg_count > 0 {
-            236.0
-        } else if call_count > 0 {
-            144.0
-        } else if items.len() >= 2 {
-            224.0
-        } else {
-            100.0
-        };
+        let hide_all_h = if items.len() >= 2 { 32.0 } else { 0.0 };
+        let gaps = items.len().saturating_sub(1) + usize::from(items.len() >= 2);
+        let height_logical = (24.0
+            + (call_count as f64) * 118.0
+            + (msg_count as f64) * 76.0
+            + hide_all_h
+            + (gaps as f64) * 8.0
+            + 6.0)
+            .max(100.0);
 
         let (wa_x, wa_y, wa_w, wa_h, scale) = query_primary_work_area_phys(app);
         let (phys_x, phys_y, phys_w, phys_h) = crate::compute_notif_rect_for_work_area(
@@ -2015,6 +2105,10 @@ static LAST_WINDOW_INTERACTION_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static BG_QOS_GEN: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static UI_IS_LOCKED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LAST_WV_RECOVERY_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 static UI_QOS_IS_BG: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static MAIN_WV_LOW_MEM: std::sync::atomic::AtomicBool =
@@ -2050,6 +2144,9 @@ pub fn mark_window_interaction() {
 pub fn set_ui_audio_playing_state(window: &tauri::WebviewWindow, active: bool) {
     use std::sync::atomic::Ordering;
     UI_AUDIO_PLAYING.store(active, Ordering::SeqCst);
+    if active {
+        BG_QOS_GEN.fetch_add(1, Ordering::SeqCst);
+    }
     if active && MAIN_WV_SUSPENDED.load(Ordering::Acquire) {
         if let Some(main_win) = window.app_handle().get_webview_window("main") {
             resume_main_webview(&main_win);
@@ -2058,6 +2155,53 @@ pub fn set_ui_audio_playing_state(window: &tauri::WebviewWindow, active: bool) {
         }
     }
 }
+
+#[cfg(target_os = "windows")]
+fn install_webview_process_failed_recovery(window: &tauri::WebviewWindow) {
+    use std::sync::atomic::Ordering;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+    };
+    use webview2_com::ProcessFailedEventHandler;
+
+    let _ = window.with_webview(|wv| unsafe {
+        let ctrl = wv.controller();
+        let Ok(core) = ctrl.CoreWebView2() else {
+            return;
+        };
+        let mut token: i64 = 0;
+        let handler = ProcessFailedEventHandler::create(Box::new(move |sender, args| {
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED;
+            if let Some(a) = args {
+                let _ = a.ProcessFailedKind(&mut kind);
+            }
+            log_diag(&format!("WebView2 ProcessFailed detected (kind={:?})", kind));
+            MAIN_WV_SUSPENDED.store(false, Ordering::SeqCst);
+            if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
+                || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED
+                || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+            {
+                let now = chrono_now();
+                let prev = LAST_WV_RECOVERY_MS.load(Ordering::Relaxed);
+                if now.saturating_sub(prev) >= 2500 {
+                    LAST_WV_RECOVERY_MS.store(now, Ordering::Relaxed);
+                    if let Some(wv2) = sender {
+                        let _ = wv2.Reload();
+                    }
+                }
+            }
+            Ok(())
+        }));
+        let _ = core.add_ProcessFailed(&handler, &mut token);
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn install_webview_process_failed_recovery(_window: &tauri::WebviewWindow) {}
 
 pub fn set_ui_call_active_state(window: &tauri::WebviewWindow, active: bool) {
     use std::sync::atomic::Ordering;
@@ -2515,7 +2659,7 @@ fn find_responsive_mirage_window(
         } else {
             String::new()
         };
-        if title == "Mirage Notification" {
+        if title == "Mirage Notification" || !title.starts_with("Mirage") {
             return 1;
         }
         let mut _res: usize = 0;
@@ -2524,20 +2668,8 @@ fn find_responsive_mirage_window(
         if !responsive {
             return 1;
         }
-        let is_mirage_title = title.starts_with("Mirage");
-        match state.best {
-            None => {
-                state.best = Some((hwnd, pid, is_mirage_title));
-            }
-            Some((_, _, best_is_title)) if !best_is_title && is_mirage_title => {
-                state.best = Some((hwnd, pid, true));
-            }
-            _ => {}
-        }
-        if is_mirage_title {
-            return 0;
-        }
-        1
+        state.best = Some((hwnd, pid, true));
+        0
     }
 
     let mut state = SearchState {
@@ -2810,6 +2942,10 @@ pub fn run() {
     log_diag("run() started");
     let res = tauri::Builder::default()
         .register_asynchronous_uri_scheme_protocol("mirage-cache", |_ctx, request, responder| {
+            if UI_IS_LOCKED.load(std::sync::atomic::Ordering::SeqCst) {
+                responder.respond(build_cache_response(423, None, None, None, Vec::new()));
+                return;
+            }
             let is_head = request.method() == tauri::http::Method::HEAD;
             let path = request.uri().path().to_string();
             let query = request.uri().query().map(|q| q.to_string());
@@ -2871,6 +3007,7 @@ pub fn run() {
             if let Some(window) = window {
                 log_diag("setup(): window found");
                 set_webview_memory_level(&window, false);
+                install_webview_process_failed_recovery(&window);
                 // Do NOT call apply_acrylic on Windows 11 - SetWindowCompositionAttribute crashes d3d11.dll with WebView2!
             } else {
                 log_diag("setup(): NO window found!");
@@ -3056,7 +3193,8 @@ pub fn run() {
             commands::stop_call_ringtone,
             commands::append_scroll_diag,
             commands::open_external_url,
-            commands::reveal_path_in_explorer
+            commands::reveal_path_in_explorer,
+            commands::set_ui_locked_state
         ])
         .run(tauri::generate_context!());
 
@@ -3166,7 +3304,7 @@ mod tests {
         assert!(commands::is_safe_sound_filename("custom_ringtone.mp3"));
         assert!(!commands::is_safe_sound_filename("C:evil.wav"));
         assert!(!commands::is_safe_sound_filename("../evil.wav"));
-        assert!(commands::reveal_path_in_explorer(r"\\evil-server\share\secret".to_string()).is_err());
+        assert!(commands::reveal_path_in_explorer_inner(r"\\evil-server\share\secret".to_string()).is_err());
         assert!(commands::open_external_url("javascript:alert(1)".to_string()).is_err());
         assert!(commands::open_external_url("file:///C:/Windows/System32/calc.exe".to_string()).is_err());
     }

@@ -4,14 +4,14 @@ use crate::error::StorageResult;
 pub(crate) fn apply_pragmas_and_migrations(conn: &Connection) -> StorageResult<()> {
     conn.execute_batch(
         r#"
+        PRAGMA busy_timeout = 5000;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
         PRAGMA cache_size = -8000;
-        PRAGMA mmap_size = 67108864;
+        PRAGMA mmap_size = 0;
         PRAGMA journal_size_limit = 8388608;
         PRAGMA temp_store = MEMORY;
-        PRAGMA busy_timeout = 5000;
 
         CREATE TABLE IF NOT EXISTS chats (
             chat_id INTEGER PRIMARY KEY,
@@ -392,6 +392,7 @@ pub(crate) fn apply_pragmas_and_migrations(conn: &Connection) -> StorageResult<(
         CREATE INDEX IF NOT EXISTS idx_chats_order ON chats (is_pinned DESC, updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_messages_chat_sent_id ON messages (chat_id, sent_at DESC, message_id DESC);
         CREATE INDEX IF NOT EXISTS idx_messages_media_kind ON messages (media_kind, sent_at DESC) WHERE has_media = 1 AND is_deleted = 0;
+        CREATE INDEX IF NOT EXISTS idx_messages_chat_media_sent ON messages (chat_id, sent_at DESC, message_id DESC) WHERE has_media = 1 AND is_deleted = 0 AND media_kind IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_media_files_chat_saved ON media_files (chat_id, saved_at DESC, id DESC);
         "#,
     )?;

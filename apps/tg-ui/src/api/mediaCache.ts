@@ -274,9 +274,9 @@ function inferTauriCachePaths(path: string, rawUrl: string): string[] {
     ];
   }
   const docFull = path.match(/^\/api\/documents\/(-?\d+)$/);
-  if (docFull) return [`lottie/${docFull[1]}.json`, `docs/${docFull[1]}.tgs`, `docs/${docFull[1]}.webm`, `docs/${docFull[1]}.webp`];
+  if (docFull) return [`doc/${docFull[1]}`];
   const docThumb = path.match(/^\/api\/documents\/(-?\d+)\/thumb$/);
-  if (docThumb) return [`doc_thumbs/${docThumb[1]}.webp`, `doc_thumbs/${docThumb[1]}.jpg`];
+  if (docThumb) return [`doc_thumb/${docThumb[1]}`];
   const storyThumb = path.match(/^\/api\/stories\/(\d+)\/thumb$/);
   if (storyThumb) return [`stories/story_${storyThumb[1]}_thumb.jpg`];
   const storyMedia = path.match(/^\/api\/stories\/(\d+)\/media$/);
@@ -343,6 +343,17 @@ function setRawBytes(key: string, val: { bytes: Uint8Array; mime: string }): voi
       rawBytesTotal = Math.max(0, rawBytesTotal - evicted.bytes.byteLength);
     }
   }
+}
+
+export function clearAllMediaCaches(): void {
+  for (const url of objectUrlCache.values()) {
+    scheduleRevokeObjectUrl(url);
+  }
+  objectUrlCache.clear();
+  directUrlCache.clear();
+  rawBytesCache.clear();
+  rawBytesTotal = 0;
+  failedUntilCache.clear();
 }
 
 export function trimMediaRamCaches(aggressive = false): void {
@@ -453,18 +464,24 @@ async function fetchAuthenticatedBytes(
   }
 
   const apiPathWithQuery = extractApiPathWithSafeQuery(rawUrl, apiPath);
-  const targetUrl =
-    apiPath.startsWith('http://') || apiPath.startsWith('https://')
-      ? rawUrl
-      : authBaseUrl
-        ? `${authBaseUrl}${apiPathWithQuery.startsWith('/') ? '' : '/'}${apiPathWithQuery}`
-        : rawUrl;
+  const isAbsUrl = rawUrl.startsWith('http://') || rawUrl.startsWith('https://');
+  const targetUrl = isAbsUrl
+    ? rawUrl
+    : authBaseUrl
+      ? `${authBaseUrl}${apiPathWithQuery.startsWith('/') ? '' : '/'}${apiPathWithQuery}`
+      : rawUrl;
 
   if (!targetUrl) return null;
 
   const headers = new Headers();
-  if (authToken) {
-    headers.set('X-Mirage-Token', authToken);
+  if (authToken && authBaseUrl) {
+    try {
+      if (new URL(targetUrl).origin === new URL(authBaseUrl).origin) {
+        headers.set('X-Mirage-Token', authToken);
+      }
+    } catch {
+      // ignore invalid URL
+    }
   }
 
   const fetchAc = new AbortController();

@@ -21,24 +21,54 @@ impl AccountManager {
 
         let accounts_file = data_dir.join("accounts.json");
         let mut accounts = if accounts_file.exists() {
-            let content = std::fs::read_to_string(&accounts_file)?;
-            match serde_json::from_str::<Vec<AccountSlot>>(&content) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    let backup = data_dir.join("accounts.json.corrupt");
+            let parsed = std::fs::read(&accounts_file)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Vec<AccountSlot>>(&bytes).ok());
+            match parsed {
+                Some(list) => list,
+                None => {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let backup = data_dir.join(format!("accounts.json.corrupt.{ts}"));
                     tracing::error!(
-                        "Failed to parse accounts.json ({err}); backing up to {}",
+                        "Failed to read/parse accounts.json; backing up to {}",
                         backup.display()
                     );
                     let _ = std::fs::copy(&accounts_file, &backup);
-                    Vec::new()
+                    let mut recovered = Vec::new();
+                    let accounts_subdir = data_dir.join("accounts");
+                    if let Ok(entries) = std::fs::read_dir(&accounts_subdir) {
+                        for entry in entries.flatten() {
+                            if entry.path().is_dir() {
+                                if let Some(name) = entry.file_name().to_str() {
+                                    if is_valid_account_id(name) && name != "default" {
+                                        recovered.push(AccountSlot {
+                                            id: name.to_string(),
+                                            display_name: format!("Account {name}"),
+                                            username: None,
+                                            phone_masked: None,
+                                            user_id: None,
+                                            dc_id: None,
+                                            is_premium: false,
+                                            background_sync_24_7: true,
+                                            is_active: false,
+                                            created_at: 0,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    recovered
                 }
             }
         } else {
             Vec::new()
         };
 
-        if accounts.is_empty() {
+        if !accounts.iter().any(|a| a.id == "default") && accounts.is_empty() {
             let default_slot = AccountSlot {
                 id: "default".to_string(),
                 display_name: "Основной аккаунт".to_string(),
@@ -52,6 +82,23 @@ impl AccountManager {
                 created_at: 0,
             };
             accounts.push(default_slot);
+            write_accounts_atomic(&accounts_file, &accounts)?;
+        } else if !accounts.iter().any(|a| a.id == "default") && data_dir.join("mirage.db").exists() {
+            accounts.insert(
+                0,
+                AccountSlot {
+                    id: "default".to_string(),
+                    display_name: "Основной аккаунт".to_string(),
+                    username: None,
+                    phone_masked: None,
+                    user_id: None,
+                    dc_id: None,
+                    is_premium: false,
+                    background_sync_24_7: true,
+                    is_active: true,
+                    created_at: 0,
+                },
+            );
             write_accounts_atomic(&accounts_file, &accounts)?;
         }
 
@@ -213,14 +260,39 @@ impl AccountManager {
         Ok(slot)
     }
 
-    pub fn remove_account(&mut self, account_id: &str) -> anyhow::Result<bool> {
+    pub fn update_account_profile_by_id(
+        &mut self,
+        account_id: &str,
+        full_name: String,
+        username: Option<String>,
+        phone_masked: Option<String>,
+        user_id: i64,
+        is_premium: bool,
+    ) -> anyhow::Result<AccountSlot> {
+        let target = self
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == account_id)
+            .ok_or_else(|| anyhow::anyhow!("Account slot '{}' not found", account_id))?;
+        target.display_name = full_name;
+        target.username = username;
+        if phone_masked.is_some() {
+            target.phone_masked = phone_masked;
+        }
+        target.user_id = Some(user_id);
+        target.is_premium = is_premium;
+        let slot = target.clone();
+        self.save()?;
+        Ok(slot)
+    }
+
+    pub fn remove_account_entry(&mut self, account_id: &str) -> anyhow::Result<bool> {
         if !is_valid_account_id(account_id) {
             anyhow::bail!("Invalid account_id: path traversal or invalid characters detected");
         }
         if self.accounts.len() <= 1 {
             anyhow::bail!("Cannot remove the last remaining account");
         }
-
         let pos = self.accounts.iter().position(|a| a.id == account_id);
         if let Some(idx) = pos {
             let was_active = self.accounts[idx].is_active;
@@ -229,16 +301,40 @@ impl AccountManager {
                 self.accounts[0].is_active = true;
             }
             self.save()?;
-            if account_id != "default" {
-                let account_dir = self.data_dir.join("accounts").join(account_id);
-                if account_dir.exists() {
-                    let _ = std::fs::remove_dir_all(&account_dir);
-                }
-            }
             Ok(true)
         } else {
             Ok(false)
         }
+    }
+
+    pub fn cleanup_removed_account_dir(&self, account_id: &str) {
+        if account_id != "default" && is_valid_account_id(account_id) {
+            let account_dir = self.data_dir.join("accounts").join(account_id);
+            if account_dir.exists() {
+                for attempt in 0..5 {
+                    match std::fs::remove_dir_all(&account_dir) {
+                        Ok(()) => break,
+                        Err(_) if attempt < 4 => {
+                            std::thread::sleep(std::time::Duration::from_millis(60 * (attempt + 1)));
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "Failed to remove account dir {} after retries: {e}",
+                                account_dir.display()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn remove_account(&mut self, account_id: &str) -> anyhow::Result<bool> {
+        let removed = self.remove_account_entry(account_id)?;
+        if removed {
+            self.cleanup_removed_account_dir(account_id);
+        }
+        Ok(removed)
     }
 }
 

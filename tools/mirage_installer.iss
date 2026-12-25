@@ -1,8 +1,8 @@
-; Mirage v1.0.0 — Minimalist Windows Installer (Inno Setup 6)
+; Mirage v1.0.1 — Minimalist Windows Installer (Inno Setup 6)
 ; Builds clean per-user installer from isolated staging dir (zero personal data).
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.0.1"
 #endif
 #ifndef StagingDir
   #define StagingDir "..\dist_release\installer_staging\Mirage"
@@ -59,12 +59,26 @@ Name: "{autodesktop}\Mirage"; Filename: "{app}\Mirage.exe"; Tasks: desktopicon
 [Run]
 Filename: "{app}\Mirage.exe"; Description: "{cm:LaunchProgram,Mirage}"; Flags: nowait postinstall skipifsilent
 
+[UninstallDelete]
+Type: files; Name: "{app}\mirage_crash.log"
+Type: files; Name: "{app}\scroll_diag.log"
+Type: files; Name: "{app}\call_diag.log"
+
 [Code]
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
-  Exec('taskkill.exe', '/F /IM Mirage.exe /IM tg-daemon.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM Mirage.exe /IM tg-daemon.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(300);
   Result := '';
+end;
+
+function InitializeUninstall(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM Mirage.exe /IM tg-daemon.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(300);
+  Result := True;
 end;

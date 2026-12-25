@@ -952,7 +952,16 @@ export const ProfileColorEditorModal: React.FC<ProfileColorEditorModalProps> = (
                           size={76}
                         />
                       </div>
-                      <div className="td-profile-name-row" style={{ color: '#fff', marginTop: 6 }}>
+                      <div
+                        className="td-profile-name-row"
+                        style={{
+                          color:
+                            selectedCollectibleGift || selectedProfileColorId !== null
+                              ? '#fff'
+                              : 'var(--text-primary)',
+                          marginTop: 6,
+                        }}
+                      >
                         <span>{renderTextWithAppleEmojis(profile?.full_name || 'Mirage User', 16, 'cp_n')}</span>
                         {selectedCollectibleGift && apiClient ? (
                           <StickerPlayer
@@ -976,7 +985,17 @@ export const ProfileColorEditorModal: React.FC<ProfileColorEditorModalProps> = (
                           <IconSparkles size={15} />
                         )}
                       </div>
-                      <div style={{ fontSize: 12.5, color: 'rgba(255,255,255,0.86)' }}>в сети</div>
+                      <div
+                        style={{
+                          fontSize: 12.5,
+                          color:
+                            selectedCollectibleGift || selectedProfileColorId !== null
+                              ? 'rgba(255,255,255,0.86)'
+                              : 'var(--text-secondary)',
+                        }}
+                      >
+                        в сети
+                      </div>
                     </div>
                   </div>
                 ) : (

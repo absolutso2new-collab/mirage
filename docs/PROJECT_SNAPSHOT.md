@@ -162,9 +162,16 @@ tgrust/
 │       │   └── vault.rs
 │       └── Cargo.toml
 ├── docs
+│   ├── screenshots
+│   │   ├── 01_channel.png
+│   │   ├── 02_dm_chat.png
+│   │   ├── 03_oled_group.png
+│   │   ├── 04_onboarding_byok.png
+│   │   └── mirage_demo.gif
 │   ├── PROJECT_SNAPSHOT.md
 │   └── TELEGRAM_OFFICIAL_REFERENCE.md
 ├── reports
+│   ├── AUDIT_MASTER_REGISTRY.md
 │   ├── PRE_RELEASE_AUDIT.md
 │   ├── STEP_00_REPORT.md
 │   ├── STEP_01_REPORT.md
@@ -212,7 +219,8 @@ tgrust/
 │   ├── STEP_41_REPORT.md
 │   ├── STEP_42_REPORT.md
 │   ├── STEP_43_REPORT.md
-│   └── STEP_44_REPORT.md
+│   ├── STEP_44_REPORT.md
+│   └── STEP_45_REPORT.md
 ├── tools
 │   ├── audit_runtime.py
 │   ├── build_release.py
@@ -288,7 +296,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 license = "MIT"
 authors = ["Mirage Contributors"]
@@ -447,7 +455,7 @@ tempfile.workspace = true
 ```toml
 [package]
 name = "tg-ui"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 license = "MIT"
 authors = ["Mirage Contributors"]
@@ -492,8 +500,8 @@ strip = "symbols"
 ## 3. PROJECT_STATE.md
 # Mirage: Состояние проекта
 
-**Текущий статус:** Этап 44 завершён — выполнен глубокий аудит и комплексная оптимизация безопасности, стабильности WebView2/SQLite, устранение утечек памяти/диска/аудио, починка полной загрузки стикерпаков/Premium-эмодзи и визуалов TGS-подарков, а также расширение паритета с официальным Telegram Desktop (отправка форматирования через MTProto `MessageEntity`, копирование кода `<pre>`, массовая пересылка/копирование, хоткеи `Ctrl+K`/`Ctrl+L`/`Ctrl+B/I/Shift+X/M/P`, подтверждение локального код-пароля, фиксы `Escape` и валидации модалок), пересобран портативный релиз (`dist_release/Mirage/` и `Mirage_Portable.zip`).
-**Дата актуализации:** 2026-12-22
+**Текущий статус:** Этап 45 завершён (релиз `v1.0.1`) — выполнен комплексный автономный аудит 29 специализированными саб-агентами + контрольный Re-Audit 5 саб-агентами; устранены критические баги переключения аккаунтов (эпохи `account_generation`, отмена фоновых задач MTProto, защита кастомных имён контактов, атомарное завершение звонков `phone.discardCall` и подтверждение в UI), гарантирована реальная доставка сообщений в Telegram после включения VPN без фальшивого локального фоллбека, ускорена загрузка стикеров/эмодзи (`PhotoCachedSize` inline cache + 1-запросный `mirage-cache://doc/{id}` и `doc_thumb/{id}` + `thumb_sem`), внедрён строгий Telegram Premium гейтинг, добавлено авто-восстановление WebView2 `ProcessFailed`, удалён нерабочий Liquid Glass и выполнен компактный редизайн экрана настроек; пересобран и опубликован релиз `v1.0.1` на GitHub.
+**Дата актуализации:** 2026-12-25
 
 ---
 
@@ -847,11 +855,14 @@ strip = "symbols"
 - `pub limit_messages: Option<usize>,`
 - `pub struct ChatExportResponse {`
 - `pub chat_id: i64,`
+- `pub chat_title: String,`
 - `pub export_dir: String,`
 - `pub html_path: Option<String>,`
 - `pub json_path: Option<String>,`
 - `pub messages_exported: usize,`
 - `pub media_exported: usize,`
+- `pub media_files_exported: usize,`
+- `pub total_bytes: u64,`
 - `pub struct TranscribeAudioResponse {`
 - `pub transcription_id: i64,`
 - `pub text: String,`
@@ -1144,6 +1155,7 @@ strip = "symbols"
 - `pub struct ServiceActionRecord {`
 - `pub kind: String,`
 - `pub call_id: Option<i64>,`
+- `pub call_id_str: Option<String>,`
 - `pub is_video: bool,`
 - `pub is_missed: bool,`
 - `pub is_busy: bool,`
@@ -1351,6 +1363,7 @@ strip = "symbols"
 - `pub created_at: i64,`
 - `pub struct StarGiftRecord {`
 - `pub id: i64,`
+- `pub id_str: Option<String>,`
 - `pub title: String,`
 - `pub emoji: String,`
 - `pub stars_cost: i64,`
@@ -1388,6 +1401,7 @@ strip = "symbols"
 - `pub pinned_to_top: bool,`
 - `pub msg_id: Option<i32>,`
 - `pub saved_id: Option<i64>,`
+- `pub saved_id_str: Option<String>,`
 - `pub struct VaultItemRecord {`
 - `pub message: MessageRecord,`
 - `pub chat_title: String,`
@@ -1568,6 +1582,7 @@ strip = "symbols"
 - `pub fn normalized_notification_mode(&self) -> &str {`
 - `pub fn should_mute_new_chat(&self, chat_type: crate::models::ChatType) -> bool {`
 - `pub fn should_notify_message(`
+- `pub fn should_notify_message_for_type(`
 - `pub struct MirageSettings {`
 - `pub ghost: GhostModeConfig,`
 - `pub audio: AudioConfig,`
@@ -1590,6 +1605,9 @@ strip = "symbols"
 - `pub fn activate_account(&mut self, account_id: &str) -> anyhow::Result<AccountSlot> {`
 - `pub fn update_account(`
 - `pub fn update_active_profile(`
+- `pub fn update_account_profile_by_id(`
+- `pub fn remove_account_entry(&mut self, account_id: &str) -> anyhow::Result<bool> {`
+- `pub fn cleanup_removed_account_dir(&self, account_id: &str) {`
 - `pub fn remove_account(&mut self, account_id: &str) -> anyhow::Result<bool> {`
 
 ### `crates/tg-daemon/src/calls.rs`
@@ -1625,6 +1643,8 @@ strip = "symbols"
 - `pub fn get_mut(&mut self, call_id: i64) -> Option<&mut ActiveCallCryptoState> {`
 - `pub fn remove(&mut self, call_id: i64) -> Option<ActiveCallCryptoState> {`
 - `pub fn is_empty(&self) -> bool {`
+- `pub fn snapshot_all(&self) -> Vec<ActiveCallCryptoState> {`
+- `pub fn drain_all(&mut self) -> Vec<ActiveCallCryptoState> {`
 - `pub fn prune_stale(&mut self, now_unix: i64, max_age_secs: i64) -> usize {`
 - `pub fn random_bytes_256(server_random: &[u8]) -> Result<Vec<u8>> {`
 - `pub fn random_call_id_i32() -> i32 {`
@@ -1737,7 +1757,22 @@ strip = "symbols"
 - `pub has_api_credentials_cached: AtomicBool,`
 - `pub global_search_cache: Mutex<GlobalSearchCache>,`
 - `pub active_search_abort: Mutex<Option<tokio::task::AbortHandle>>,`
+- `pub account_switch_lock: tokio::sync::Mutex<()>,`
+- `pub account_generation: std::sync::atomic::AtomicU64,`
+- `pub collector_cancel: Mutex<Option<tokio::sync::watch::Sender<bool>>>,`
+- `pub connected_accounts: Mutex<HashSet<String>>,`
+- `pub active_calls: Arc<Mutex<crate::calls::ActiveCallRegistry>>,`
+- `pub reconnect_notify: Arc<tokio::sync::Notify>,`
+- `pub outbound_ready_notify: Arc<tokio::sync::Notify>,`
+- `pub allow_offline_mock_delivery: AtomicBool,`
+- `pub passcode_verify_lock: tokio::sync::Mutex<()>,`
 - `pub fn new(`
+- `pub fn current_account_generation(&self) -> u64 {`
+- `pub fn bump_account_generation(&self) -> u64 {`
+- `pub fn cancel_active_collector(&self) {`
+- `pub async fn reset_account_scoped_state(&self) {`
+- `pub async fn discard_active_calls_before_switch(&self) {`
+- `pub async fn wait_for_outbound(`
 - `pub fn refresh_auth_flags(&self) {`
 - `pub fn media_roots_snapshot(&self) -> (PathBuf, PathBuf, Vec<PathBuf>) {`
 - `pub fn refresh_media_roots_from_vault(&self, vault: &tg_storage::Vault) {`
@@ -1955,6 +1990,7 @@ strip = "symbols"
 - `pub fn cache_root(&self) -> &Path {`
 - `pub fn open_in_memory(media_root: impl AsRef<Path>) -> StorageResult<Self> {`
 - `pub fn upsert_chat(&self, chat: &ChatRecord) -> StorageResult<()> {`
+- `pub fn update_contact_chat_title(`
 - `pub fn update_user_status_meta(`
 - `pub fn update_user_status_meta_with_ts(`
 - `pub fn update_chat_mute(&self, chat_id: i64, is_muted: bool) -> StorageResult<bool> {`
@@ -2014,6 +2050,9 @@ strip = "symbols"
 - `pub fn upsert_folder(&self, folder: &ChatFolderRecord) -> StorageResult<()> {`
 - `pub fn replace_folders(&mut self, folders: &[ChatFolderRecord]) -> StorageResult<()> {`
 - `pub fn recompute_all_folder_tags(&mut self) -> StorageResult<()> {`
+- `pub fn upsert_doc_meta_batch(&mut self, items: &[(i64, Vec<u8>, i64)]) -> StorageResult<usize> {`
+- `pub fn prune_stale_caches(&mut self, now_unix: i64) -> StorageResult<usize> {`
+- `pub fn wal_checkpoint_truncate(&self) {`
 - `pub fn upsert_doc_meta(&self, document_id: i64, raw_tl: &[u8], updated_at: i64) -> StorageResult<()> {`
 - `pub fn get_doc_meta(&self, document_id: i64) -> StorageResult<Option<Vec<u8>>> {`
 - `pub fn list_folders(&self) -> StorageResult<Vec<ChatFolderRecord>> {`
@@ -2068,7 +2107,8 @@ strip = "symbols"
 - `pub fn resolve_cached_file_target_in(`
 - `pub fn resolve_cached_file_head(`
 - `pub fn resolve_cached_file_bytes_with_etag(`
-- `pub fn reveal_path_in_explorer(path: String) -> Result<(), String> {`
+- `pub fn set_ui_locked_state(window: tauri::WebviewWindow, locked: bool) -> Result<(), String> {`
+- `pub fn reveal_path_in_explorer(window: tauri::WebviewWindow, path: String) -> Result<(), String> {`
 - `pub fn validate_external_url(url: &str) -> Result<String, String> {`
 - `pub fn open_external_url(url: String) -> Result<(), String> {`
 - `pub async fn get_ipc_connection() -> Option<tg_core::ipc::IpcConnectionInfo> {`

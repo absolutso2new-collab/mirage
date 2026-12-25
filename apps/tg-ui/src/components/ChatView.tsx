@@ -1296,7 +1296,9 @@ const FeedRowItem = React.memo<FeedRowItemProps>(({
     reactions.length === 0 &&
     !isBroadcastChannel &&
     !hasBlockEntity &&
-    !hasWebPage;
+    !hasWebPage &&
+    !isTranslating &&
+    !translatedEntry;
 
   const isBareVisualOverlay =
     !inlineFooterAllowed &&
@@ -2305,7 +2307,8 @@ const ChatUploadDock = React.memo<{ chatId: number }>(({ chatId }) => {
     <div className="td-upload-progress-dock" role="status" aria-live="polite">
       {uploads.map((up) => {
         const total = Math.max(1, up.total_bytes || 1);
-        const pct = Math.max(2, Math.min(100, Math.round((up.sent_bytes / total) * 100)));
+        const sentBytes = up.uploaded_bytes ?? up.sent_bytes ?? 0;
+        const pct = Math.max(2, Math.min(100, Math.round((sentBytes / total) * 100)));
         const speedBps = up.speed_bps ?? 0;
         const speedMb = speedBps > 1024 ? `${(speedBps / (1024 * 1024)).toFixed(1)} MB/s` : null;
         const phaseLabel =
@@ -2319,9 +2322,9 @@ const ChatUploadDock = React.memo<{ chatId: number }>(({ chatId }) => {
             <div className="td-upload-progress-spinner" aria-hidden="true" />
             <div className="td-upload-progress-body">
               <div className="td-upload-progress-top">
-                <span className="td-upload-progress-name">{up.filename}</span>
+                <span className="td-upload-progress-name">{up.file_name || up.filename || 'Файл'}</span>
                 <span className="td-upload-progress-meta">
-                  {pct}% · {formatSizeHuman(up.sent_bytes)} / {formatSizeHuman(total)}
+                  {pct}% · {formatSizeHuman(sentBytes)} / {formatSizeHuman(total)}
                   {speedMb ? ` · ${speedMb}` : ''}
                 </span>
               </div>
@@ -2361,6 +2364,7 @@ interface ChatComposerBarProps {
   onRefresh?: () => void;
   onMessageUpdated?: (msg: MessageRecord) => void;
   onJumpToBottom: () => void;
+  isSelfPremium?: boolean;
 }
 
 const ChatComposerBar = React.memo<ChatComposerBarProps>(({
@@ -2368,6 +2372,7 @@ const ChatComposerBar = React.memo<ChatComposerBarProps>(({
   apiClient,
   telegramConnected,
   settings,
+  isSelfPremium = false,
   replyToMsg,
   editingMsg,
   composerReplyThumb,
@@ -2546,10 +2551,17 @@ const ChatComposerBar = React.memo<ChatComposerBarProps>(({
         return;
       }
 
-      await apiClient.sendMessage(targetCid, {
+      const resp = await apiClient.sendMessage(targetCid, {
         text,
         reply_to_msg_id: replyToMsg?.message_id ?? null,
       });
+      if (!resp.delivered_to_telegram) {
+        showToast(
+          'Сообщение не подтверждено серверами Telegram. Проверьте подключение/VPN и повторите отправку.',
+          'danger'
+        );
+        return;
+      }
       setDraftForChat(targetCid, '');
       if (activeChatIdRef.current === targetCid) {
         setInputText('');
@@ -2557,11 +2569,24 @@ const ChatComposerBar = React.memo<ChatComposerBarProps>(({
         onRefresh?.();
         onJumpToBottom();
       }
-    } catch {
-      showToast(
-        editingMsg ? 'Не удалось изменить сообщение' : 'Не удалось отправить сообщение',
-        'danger'
-      );
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status === 403) {
+        showToast(
+          'Отправка запрещена (для премиум-эмодзи требуется Telegram Premium)',
+          'danger'
+        );
+      } else if (status === 503 || status === 504) {
+        showToast(
+          'Нет подтверждения от серверов Telegram — проверьте сеть или VPN и повторите',
+          'danger'
+        );
+      } else {
+        showToast(
+          editingMsg ? 'Не удалось изменить сообщение' : 'Не удалось доставить сообщение в Telegram',
+          'danger'
+        );
+      }
     } finally {
       setIsSending(false);
     }
@@ -2569,19 +2594,30 @@ const ChatComposerBar = React.memo<ChatComposerBarProps>(({
 
   const handleSelectSticker = async (sticker: StickerItem) => {
     if (!apiClient) return;
+    if (sticker.is_premium && !isSelfPremium) {
+      showToast('Премиум-стикеры доступны только с Telegram Premium', 'info');
+      return;
+    }
+    const targetCid = chat.chat_id;
     setIsPickerOpen(false);
     try {
-      await apiClient.sendDocument(chat.chat_id, {
+      const resp = await apiClient.sendDocument(targetCid, {
         document_id: sticker.document_id_str || sticker.document_id,
         kind: 'sticker',
         emoji: sticker.emoji,
         reply_to_msg_id: replyToMsg?.message_id ?? null,
       });
-      onClearReply();
-      onRefresh?.();
-      onJumpToBottom();
+      if (!resp.delivered_to_telegram) {
+        showToast('Стикер не доставлен в Telegram — проверьте подключение/VPN', 'danger');
+        return;
+      }
+      if (activeChatIdRef.current === targetCid) {
+        onClearReply();
+        onRefresh?.();
+        onJumpToBottom();
+      }
     } catch {
-      showToast('Не удалось отправить стикер', 'danger');
+      showToast('Не удалось отправить стикер в Telegram', 'danger');
     }
   };
 
@@ -2806,7 +2842,9 @@ const ChatComposerBar = React.memo<ChatComposerBarProps>(({
               onSelectGif={handleSelectGif}
               client={apiClient}
               telegramConnected={telegramConnected}
-              localPremiumEnabled={settings.theme.local_telegram_premium}
+              localPremiumEnabled={false}
+              isSelfPremium={isSelfPremium}
+              onRequirePremium={(msg) => showToast(msg || 'Доступно только с Telegram Premium', 'info')}
               powerSaving={settings.advanced.power_saving_disable_animations}
             />
           </PanelErrorBoundary>
@@ -3246,7 +3284,7 @@ const ChatViewInner: React.FC<ChatViewProps> = ({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
-        if (!chat) return;
+        if (!chat || document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
         e.preventDefault();
         setChatSearchOpen(true);
         window.setTimeout(() => searchInputRef.current?.focus(), 0);
@@ -3258,12 +3296,15 @@ const ChatViewInner: React.FC<ChatViewProps> = ({
         } else if (chatSearchOpen) {
           setChatSearchOpen(false);
           setChatSearchQuery('');
+        } else if (selectionMode) {
+          setSelectionMode(false);
+          setSelectedIds([]);
         }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [chat, contextMenu, chatSearchOpen]);
+  }, [chat, contextMenu, chatSearchOpen, selectionMode]);
 
   useEffect(() => {
     if (!headerMenuOpen) return;
@@ -5860,6 +5901,7 @@ const ChatViewInner: React.FC<ChatViewProps> = ({
           apiClient={apiClient}
           telegramConnected={telegramConnected}
           settings={settings}
+          isSelfPremium={isSelfPremium}
           replyToMsg={replyToMsg}
           editingMsg={editingMsg}
           composerReplyThumb={composerReplyThumb}
@@ -5892,7 +5934,7 @@ const ChatViewInner: React.FC<ChatViewProps> = ({
           isPinned={peerInfo?.pinned_message_id === contextMenu.msg.message_id}
           availableReactions={availableReactions}
           apiClient={apiClient}
-          isSelfPremium={isSelfPremium || settings.theme.local_telegram_premium}
+          isSelfPremium={isSelfPremium}
           showTranslateButton={settings.advanced.show_translate_button !== false}
           onClose={() => setContextMenu(null)}
           onReact={(target, currentlyChosen) => {
@@ -6303,7 +6345,9 @@ const ChatViewInner: React.FC<ChatViewProps> = ({
             }}
             client={apiClient}
             telegramConnected={telegramConnected}
-            localPremiumEnabled={settings.theme.local_telegram_premium}
+            localPremiumEnabled={false}
+            isSelfPremium={isSelfPremium}
+            onRequirePremium={(msg) => showToast(msg || 'Доступно только с Telegram Premium', 'info')}
             powerSaving={settings.advanced.power_saving_disable_animations}
           />
         </PanelErrorBoundary>

@@ -101,11 +101,7 @@ impl GhostPolicy {
             return false;
         }
         if let Ok(Some(chat)) = vault.get_chat(chat_id) {
-            if let Some(u) = chat.username.as_deref() {
-                if u.trim().to_ascii_lowercase().ends_with("bot") {
-                    return true;
-                }
-            }
+            return chat.is_bot;
         }
         false
     }

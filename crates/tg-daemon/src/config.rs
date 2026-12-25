@@ -149,8 +149,11 @@ pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>> {
             std::io::Error::last_os_error()
         );
     }
-    let slice = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) };
+    let slice = unsafe { std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize) };
     let plain = slice.to_vec();
+    for b in slice.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
     unsafe {
         LocalFree(output.pbData as _);
     }
@@ -201,7 +204,19 @@ pub(crate) fn atomic_write_file(target: &Path, data: &[u8]) -> Result<()> {
         uuid::Uuid::new_v4()
     );
     let tmp = target.with_file_name(tmp_name);
-    std::fs::write(&tmp, data)?;
+    {
+        use std::io::Write;
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(data)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+    }
 
     #[cfg(windows)]
     {
@@ -226,7 +241,7 @@ pub(crate) fn atomic_write_file(target: &Path, data: &[u8]) -> Result<()> {
             .chain(std::iter::once(0))
             .collect();
         let mut last_err = None;
-        for attempt in 0..3 {
+        for attempt in 0..8 {
             let ok = unsafe {
                 MoveFileExW(
                     src.as_ptr(),
@@ -237,9 +252,14 @@ pub(crate) fn atomic_write_file(target: &Path, data: &[u8]) -> Result<()> {
             if ok != 0 {
                 return Ok(());
             }
-            last_err = Some(std::io::Error::last_os_error());
-            if attempt < 2 {
-                std::thread::sleep(std::time::Duration::from_millis(20));
+            let err = std::io::Error::last_os_error();
+            let retryable = matches!(err.raw_os_error(), Some(5 | 32 | 33));
+            last_err = Some(err);
+            if retryable && attempt < 7 {
+                let delay_ms = (20u64 << attempt.min(4)).min(160);
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            } else {
+                break;
             }
         }
         let _ = std::fs::remove_file(&tmp);
@@ -328,27 +348,56 @@ pub fn resolve_data_dir() -> PathBuf {
         }
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            let exe_data = exe_dir.join("data");
-            if exe_data.exists() {
-                return normalize(exe_data);
-            }
+    fn is_dir_writable(dir: &Path) -> bool {
+        if std::fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+        let probe = dir.join(format!(".mirage_probe_{}", uuid::Uuid::new_v4()));
+        if std::fs::write(&probe, b"ok").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            true
+        } else {
+            false
         }
     }
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
-            // Keep portable executables anchored next to the binary rather than arbitrary CWD,
-            // unless we are running inside a Cargo workspace dev checkout (CWD has Cargo.toml).
-            let exe_name = exe
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let in_cargo_workspace = PathBuf::from("Cargo.toml").exists();
-            if exe_name == "tg-daemon" && !in_cargo_workspace {
-                return normalize(exe_dir.join("data"));
+            let exe_data = exe_dir.join("data");
+            if exe_data.exists() && is_dir_writable(&exe_data) {
+                return normalize(exe_data);
+            }
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                let exe_data = exe_dir.join("data");
+                if is_dir_writable(&exe_data) {
+                    return normalize(exe_data);
+                }
+            }
+        }
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            return normalize(PathBuf::from(local_app_data).join("Mirage").join("data"));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                let exe_name = exe
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let in_cargo_workspace = PathBuf::from("Cargo.toml").exists();
+                if exe_name == "tg-daemon" && !in_cargo_workspace {
+                    return normalize(exe_dir.join("data"));
+                }
             }
         }
     }

@@ -560,6 +560,10 @@ export type DaemonPushEvent =
           chat_id_str?: string | null;
           message_ids: number[];
         };
+      }
+    | {
+        type: 'ResyncRequired';
+        payload: { lagged: number };
       };
 
 export interface AuthStateResponse {
@@ -887,16 +891,18 @@ export interface SharedTabResponse {
 export interface SendMessageRequest {
   text: string;
   reply_to_msg_id?: number | null;
-  custom_emoji_ids?: number[] | null;
+  custom_emoji_ids?: Array<number | string> | null;
   sticker_document_id?: number | string | null;
 }
 
 export interface UploadProgressPayload {
   upload_id: string;
   chat_id: number;
-  filename: string;
-  phase: 'reading' | 'uploading_daemon' | 'uploading_telegram' | 'done';
-  sent_bytes: number;
+  file_name?: string;
+  filename?: string;
+  phase: 'reading' | 'uploading_daemon' | 'uploading_telegram' | 'done' | 'error';
+  uploaded_bytes?: number;
+  sent_bytes?: number;
   total_bytes: number;
   speed_bps?: number;
 }

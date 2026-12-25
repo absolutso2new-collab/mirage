@@ -3349,7 +3349,7 @@ checksum = "6ecfad6c3abc80a577f2b91c1e412ee57e7a060d430b553c1b0c940974ebcd49"
 
 [[package]]
 name = "tg-audio"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "nnnoiseless",
  "serde",
@@ -3359,7 +3359,7 @@ dependencies = [
 
 [[package]]
 name = "tg-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64",
  "flate2",
@@ -3370,7 +3370,7 @@ dependencies = [
 
 [[package]]
 name = "tg-daemon"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -3407,7 +3407,7 @@ dependencies = [
 
 [[package]]
 name = "tg-storage"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "rusqlite",
  "serde",

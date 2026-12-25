@@ -78,14 +78,75 @@ impl Vault {
         let cache_root = resolve_cache_root_for_db(db_path, media_root);
         ensure_cache_subdirs(&cache_root)?;
 
-        let conn = Connection::open(db_path)?;
-        apply_pragmas_and_migrations(&conn)?;
+        let conn = match Self::open_and_validate_conn(db_path) {
+            Ok(c) => c,
+            Err(err) => {
+                if Self::is_corrupt_db_error(&err) && db_path.exists() {
+                    Self::quarantine_corrupt_db(db_path);
+                    Self::open_and_validate_conn(db_path)?
+                } else {
+                    return Err(err);
+                }
+            }
+        };
 
         Ok(Self {
             conn,
             media_root: media_root.to_path_buf(),
             cache_root,
         })
+    }
+
+    fn open_and_validate_conn(db_path: &Path) -> StorageResult<Connection> {
+        let conn = Connection::open(db_path)?;
+        apply_pragmas_and_migrations(&conn)?;
+        let check: String = conn
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+            .unwrap_or_else(|_| "failed".to_string());
+        if !check.eq_ignore_ascii_case("ok") {
+            return Err(crate::error::StorageError::Sqlite(
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                    Some(format!("quick_check failed: {check}")),
+                ),
+            ));
+        }
+        Ok(conn)
+    }
+
+    fn is_corrupt_db_error(err: &crate::error::StorageError) -> bool {
+        match err {
+            crate::error::StorageError::Sqlite(rusqlite::Error::SqliteFailure(e, _)) => {
+                matches!(
+                    e.extended_code & 0xFF,
+                    rusqlite::ffi::SQLITE_CORRUPT | rusqlite::ffi::SQLITE_NOTADB
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn quarantine_corrupt_db(db_path: &Path) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let base_name = db_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mirage.db");
+        let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+        for suffix in ["", "-wal", "-shm"] {
+            let src = if suffix.is_empty() {
+                db_path.to_path_buf()
+            } else {
+                parent.join(format!("{base_name}{suffix}"))
+            };
+            if src.exists() {
+                let dst = parent.join(format!("{base_name}{suffix}.corrupt.{ts}"));
+                let _ = std::fs::rename(&src, &dst);
+            }
+        }
     }
 
     pub fn media_root(&self) -> &Path {
@@ -118,16 +179,42 @@ impl Vault {
 
     pub fn upsert_chat(&self, chat: &ChatRecord) -> StorageResult<()> {
         let folder_tags_json = serde_json::to_string(&chat.folder_tags).unwrap_or_else(|_| "[]".to_string());
+        let existing_meta: StoredPeerStatusMeta = self
+            .conn
+            .query_row(
+                "SELECT peer_status_json FROM chats WHERE chat_id = ?1",
+                params![chat.chat_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|raw| serde_json::from_str::<StoredPeerStatusMeta>(&raw).ok())
+            .unwrap_or_default();
+        let merged_read_outbox = match (existing_meta.read_outbox_max_id, chat.read_outbox_max_id) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         let peer_status_meta = StoredPeerStatusMeta {
             is_online: chat.is_online,
-            last_seen_text: chat.last_seen_text.clone(),
-            is_verified: chat.is_verified,
-            is_premium: chat.is_premium,
-            emoji_status_doc_id_str: chat.emoji_status_doc_id_str.clone(),
-            profile_backdrop: chat.profile_backdrop.clone(),
-            read_outbox_max_id: chat.read_outbox_max_id,
-            status_was_online_at: chat.status_was_online_at,
-            status_online_expires_at: chat.status_online_expires_at,
+            last_seen_text: chat.last_seen_text.clone().or(existing_meta.last_seen_text),
+            is_verified: chat.is_verified || existing_meta.is_verified,
+            is_premium: chat.is_premium || existing_meta.is_premium,
+            emoji_status_doc_id_str: chat
+                .emoji_status_doc_id_str
+                .clone()
+                .or(existing_meta.emoji_status_doc_id_str),
+            profile_backdrop: chat
+                .profile_backdrop
+                .clone()
+                .or(existing_meta.profile_backdrop),
+            read_outbox_max_id: merged_read_outbox,
+            status_was_online_at: chat
+                .status_was_online_at
+                .or(existing_meta.status_was_online_at),
+            status_online_expires_at: chat
+                .status_online_expires_at
+                .or(existing_meta.status_online_expires_at),
         };
         let peer_status_json =
             serde_json::to_string(&peer_status_meta).unwrap_or_else(|_| "{}".to_string());
@@ -141,17 +228,43 @@ impl Vault {
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
             ON CONFLICT(chat_id) DO UPDATE SET
                 chat_type = excluded.chat_type,
-                title = excluded.title,
+                title = CASE
+                    WHEN TRIM(excluded.title) = ''
+                      OR excluded.title = 'Unknown'
+                      OR excluded.title LIKE 'User #%'
+                      OR (
+                          TRIM(chats.title) != ''
+                          AND chats.title != 'Unknown'
+                          AND chats.title NOT LIKE 'User #%'
+                          AND (
+                              (chats.is_contact = 1 AND excluded.is_contact = 0)
+                              OR (excluded.username IS NOT NULL AND (excluded.title = excluded.username OR excluded.title = '@' || excluded.username))
+                              OR (chats.username IS NOT NULL AND (excluded.title = chats.username OR excluded.title = '@' || chats.username))
+                          )
+                      )
+                    THEN chats.title
+                    ELSE excluded.title
+                END,
                 username = COALESCE(excluded.username, chats.username),
-                unread_count = excluded.unread_count,
-                last_message_id = COALESCE(excluded.last_message_id, chats.last_message_id),
+                unread_count = CASE
+                    WHEN excluded.last_message_id IS NOT NULL
+                      AND chats.last_message_id IS NOT NULL
+                      AND excluded.last_message_id < chats.last_message_id
+                    THEN chats.unread_count
+                    ELSE excluded.unread_count
+                END,
+                last_message_id = CASE
+                    WHEN chats.last_message_id IS NULL THEN excluded.last_message_id
+                    WHEN excluded.last_message_id IS NULL THEN chats.last_message_id
+                    ELSE MAX(chats.last_message_id, excluded.last_message_id)
+                END,
                 updated_at = MAX(chats.updated_at, excluded.updated_at),
                 is_pinned = excluded.is_pinned,
                 is_archived = excluded.is_archived,
                 is_muted = excluded.is_muted,
                 last_message_sender = COALESCE(excluded.last_message_sender, chats.last_message_sender),
                 is_bot = excluded.is_bot,
-                is_contact = excluded.is_contact,
+                is_contact = CASE WHEN excluded.is_contact = 1 THEN 1 ELSE chats.is_contact END,
                 participants_count = COALESCE(excluded.participants_count, chats.participants_count),
                 can_send_messages = excluded.can_send_messages,
                 photo_id = COALESCE(excluded.photo_id, chats.photo_id),
@@ -186,6 +299,23 @@ impl Vault {
                 peer_status_json,
                 chat.read_inbox_max_id,
             ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_contact_chat_title(
+        &self,
+        chat_id: i64,
+        title: &str,
+        username: Option<&str>,
+    ) -> StorageResult<()> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE chats SET title = ?1, username = COALESCE(?2, username), is_contact = 1 WHERE chat_id = ?3",
+            params![trimmed, username, chat_id],
         )?;
         Ok(())
     }
@@ -974,7 +1104,10 @@ impl Vault {
                 text = CASE WHEN messages.is_deleted = 1 THEN messages.text ELSE excluded.text END,
                 reply_to_msg_id = COALESCE(excluded.reply_to_msg_id, messages.reply_to_msg_id),
                 sent_at = excluded.sent_at,
-                edited_at = COALESCE(messages.edited_at, excluded.edited_at),
+                edited_at = CASE
+                    WHEN messages.is_deleted = 1 THEN messages.edited_at
+                    ELSE COALESCE(excluded.edited_at, messages.edited_at)
+                END,
                 is_outgoing = excluded.is_outgoing,
                 is_deleted = CASE WHEN messages.is_deleted = 1 THEN 1 ELSE excluded.is_deleted END,
                 deleted_at = COALESCE(messages.deleted_at, excluded.deleted_at),
@@ -999,8 +1132,7 @@ impl Vault {
                 media_height = COALESCE(excluded.media_height, messages.media_height),
                 entities_json = CASE
                     WHEN messages.is_deleted = 1 THEN messages.entities_json
-                    WHEN excluded.entities_json != '[]' THEN excluded.entities_json
-                    ELSE messages.entities_json
+                    ELSE excluded.entities_json
                 END,
                 media_meta_json = CASE
                     WHEN excluded.media_meta_json != '{}' THEN excluded.media_meta_json
@@ -1137,7 +1269,10 @@ impl Vault {
                 text = CASE WHEN messages.is_deleted = 1 THEN messages.text ELSE excluded.text END,
                 reply_to_msg_id = COALESCE(excluded.reply_to_msg_id, messages.reply_to_msg_id),
                 sent_at = excluded.sent_at,
-                edited_at = COALESCE(messages.edited_at, excluded.edited_at),
+                edited_at = CASE
+                    WHEN messages.is_deleted = 1 THEN messages.edited_at
+                    ELSE COALESCE(excluded.edited_at, messages.edited_at)
+                END,
                 is_outgoing = excluded.is_outgoing,
                 is_deleted = CASE WHEN messages.is_deleted = 1 THEN 1 ELSE excluded.is_deleted END,
                 deleted_at = COALESCE(messages.deleted_at, excluded.deleted_at),
@@ -1162,8 +1297,7 @@ impl Vault {
                 media_height = COALESCE(excluded.media_height, messages.media_height),
                 entities_json = CASE
                     WHEN messages.is_deleted = 1 THEN messages.entities_json
-                    WHEN excluded.entities_json != '[]' THEN excluded.entities_json
-                    ELSE messages.entities_json
+                    ELSE excluded.entities_json
                 END,
                 media_meta_json = CASE
                     WHEN excluded.media_meta_json != '{}' THEN excluded.media_meta_json
@@ -1681,6 +1815,10 @@ impl Vault {
                 tx.execute("DELETE FROM messages_fts WHERE rowid = ?1", params![rowid])?;
             }
             tx.execute(
+                "DELETE FROM messages_fts WHERE chat_id = ?1 AND message_id = ?2",
+                params![chat_id, mid],
+            )?;
+            tx.execute(
                 "DELETE FROM messages_fts_map WHERE chat_id = ?1 AND message_id = ?2",
                 params![chat_id, mid],
             )?;
@@ -1697,23 +1835,31 @@ impl Vault {
                 params![chat_id, mid],
             )?;
         }
-        // Keep chats.last_message_* consistent if the latest message was deleted
-        let latest: Option<(i64, String, i64)> = tx
+        Self::refresh_chat_last_message_tx(&tx, chat_id)?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    fn refresh_chat_last_message_tx(tx: &rusqlite::Transaction<'_>, chat_id: i64) -> StorageResult<()> {
+        let latest: Option<(i64, Option<String>, i64)> = tx
             .query_row(
-                "SELECT message_id, text, sent_at FROM messages WHERE chat_id = ?1 ORDER BY sent_at DESC, message_id DESC LIMIT 1",
+                "SELECT message_id, sender_name, sent_at FROM messages WHERE chat_id = ?1 ORDER BY sent_at DESC, message_id DESC LIMIT 1",
                 params![chat_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        if let Some((last_id, last_text, last_at)) = latest {
-            let preview: String = last_text.chars().take(120).collect();
-            let _ = tx.execute(
-                "UPDATE chats SET last_message_id = ?1, last_message_preview = ?2, last_message_at = ?3 WHERE chat_id = ?4",
-                params![last_id, preview, last_at, chat_id],
-            );
+        if let Some((last_id, last_sender, last_at)) = latest {
+            tx.execute(
+                "UPDATE chats SET last_message_id = ?1, last_message_sender = ?2, updated_at = ?3 WHERE chat_id = ?4",
+                params![last_id, last_sender, last_at, chat_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE chats SET last_message_id = NULL, last_message_sender = NULL WHERE chat_id = ?1",
+                params![chat_id],
+            )?;
         }
-        tx.commit()?;
-        Ok(removed)
+        Ok(())
     }
 
     pub fn hard_delete_messages_global(&mut self, message_ids: &[i64]) -> StorageResult<usize> {
@@ -1722,6 +1868,7 @@ impl Vault {
         }
         let tx = self.conn.transaction()?;
         let mut removed = 0usize;
+        let mut affected_chats = std::collections::HashSet::new();
         for &mid in message_ids {
             let chat_ids: Vec<i64> = {
                 let mut stmt = tx.prepare(
@@ -1731,6 +1878,7 @@ impl Vault {
                 rows.filter_map(Result::ok).collect()
             };
             for cid in chat_ids {
+                affected_chats.insert(cid);
                 let old_rowid: Option<i64> = tx
                     .query_row(
                         "SELECT fts_rowid FROM messages_fts_map WHERE chat_id = ?1 AND message_id = ?2",
@@ -1741,6 +1889,10 @@ impl Vault {
                 if let Some(rowid) = old_rowid {
                     tx.execute("DELETE FROM messages_fts WHERE rowid = ?1", params![rowid])?;
                 }
+                tx.execute(
+                    "DELETE FROM messages_fts WHERE chat_id = ?1 AND message_id = ?2",
+                    params![cid, mid],
+                )?;
                 tx.execute(
                     "DELETE FROM messages_fts_map WHERE chat_id = ?1 AND message_id = ?2",
                     params![cid, mid],
@@ -1758,6 +1910,9 @@ impl Vault {
                     params![cid, mid],
                 )?;
             }
+        }
+        for cid in affected_chats {
+            Self::refresh_chat_last_message_tx(&tx, cid)?;
         }
         tx.commit()?;
         Ok(removed)
@@ -1914,6 +2069,15 @@ impl Vault {
 
         if safe_name.is_empty() || safe_name.chars().all(|c| c == '.') {
             "file.bin".to_string()
+        } else if safe_name.chars().count() > 80 {
+            if let Some(dot_idx) = safe_name.rfind('.') {
+                let ext: String = safe_name[dot_idx..].chars().take(12).collect();
+                let stem_budget = 80usize.saturating_sub(ext.chars().count()).max(1);
+                let stem: String = safe_name[..dot_idx].chars().take(stem_budget).collect();
+                format!("{stem}{ext}")
+            } else {
+                safe_name.chars().take(80).collect()
+            }
         } else {
             safe_name
         }
@@ -2119,20 +2283,30 @@ impl Vault {
         if message_ids.is_empty() {
             return Ok(out);
         }
-        let mut stmt = self.conn.prepare_cached(
-            r#"
-            SELECT mf.id, mf.chat_id, mf.message_id, mf.kind, mf.local_path, mf.original_name,
-                   mf.mime_type, mf.size_bytes, mf.is_ttl, mf.saved_at,
-                   COALESCE(mf.duration_secs, m.media_duration_secs),
-                   COALESCE(m.sent_at, mf.saved_at)
-            FROM media_files mf
-            LEFT JOIN messages m ON m.chat_id = mf.chat_id AND m.message_id = mf.message_id
-            WHERE mf.chat_id = ?1 AND mf.message_id = ?2
-            ORDER BY mf.id ASC
-            "#,
-        )?;
-        for &msg_id in message_ids {
-            let rows = stmt.query_map(params![chat_id, msg_id], |row| {
+        for chunk in message_ids.chunks(200) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                r#"
+                SELECT mf.id, mf.chat_id, mf.message_id, mf.kind, mf.local_path, mf.original_name,
+                       mf.mime_type, mf.size_bytes, mf.is_ttl, mf.saved_at,
+                       COALESCE(mf.duration_secs, m.media_duration_secs),
+                       COALESCE(m.sent_at, mf.saved_at)
+                FROM media_files mf
+                LEFT JOIN messages m ON m.chat_id = mf.chat_id AND m.message_id = mf.message_id
+                WHERE mf.chat_id = ?1 AND mf.message_id IN ({placeholders})
+                ORDER BY mf.message_id ASC, mf.id ASC
+                "#
+            );
+            let mut param_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+            param_vals.push(rusqlite::types::Value::Integer(chat_id));
+            for &mid in chunk {
+                param_vals.push(rusqlite::types::Value::Integer(mid));
+            }
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(param_vals), |row| {
                 let id: i64 = row.get(0)?;
                 let kind_str: String = row.get(3)?;
                 let is_ttl_num: i32 = row.get(8)?;
@@ -2152,12 +2326,9 @@ impl Vault {
                     stream_url: Some(format!("/api/media/{id}")),
                 })
             })?;
-            let mut list = Vec::new();
             for r in rows {
-                list.push(r?);
-            }
-            if !list.is_empty() {
-                out.insert(msg_id, list);
+                let rec = r?;
+                out.entry(rec.message_id).or_default().push(rec);
             }
         }
         Ok(out)
@@ -2436,7 +2607,7 @@ impl Vault {
 
         // Sanitize tokens safely for FTS5: extract alphanumeric tokens, wrap in double quotes with prefix *
         let tokens: Vec<String> = trimmed
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .split(|c: char| !c.is_alphanumeric())
             .filter(|s| !s.is_empty())
             .map(|s| format!("\"{}\"*", s.replace('"', "\"\"")))
             .collect();
@@ -2636,16 +2807,77 @@ impl Vault {
         let folders = self.list_folders()?;
         let chats = self.list_chats(5000)?;
         let tx = self.conn.transaction()?;
-        for chat in chats {
-            let tags = resolve_folder_tags(&chat, &folders, Vec::new());
-            let json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
-            tx.execute(
+        {
+            let mut stmt = tx.prepare_cached(
                 "UPDATE chats SET folder_tags_json = ?1 WHERE chat_id = ?2",
-                params![json, chat.chat_id],
             )?;
+            for chat in chats {
+                let tags = resolve_folder_tags(&chat, &folders, Vec::new());
+                if tags == chat.folder_tags {
+                    continue;
+                }
+                let json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
+                stmt.execute(params![json, chat.chat_id])?;
+            }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn upsert_doc_meta_batch(&mut self, items: &[(i64, Vec<u8>, i64)]) -> StorageResult<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                r#"
+                INSERT INTO doc_meta (document_id, raw_tl, updated_at)
+                VALUES (?1, ?2, ?3)
+                ON CONFLICT(document_id) DO UPDATE SET
+                    raw_tl = excluded.raw_tl,
+                    updated_at = excluded.updated_at
+                "#,
+            )?;
+            for (doc_id, raw_tl, updated_at) in items {
+                stmt.execute(params![doc_id, raw_tl, updated_at])?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn prune_stale_caches(&mut self, now_unix: i64) -> StorageResult<usize> {
+        let tx = self.conn.transaction()?;
+        let mut deleted = 0usize;
+        let stale_30d = now_unix.saturating_sub(30 * 86_400);
+        let stale_7d = now_unix.saturating_sub(7 * 86_400);
+        deleted += tx.execute(
+            "DELETE FROM doc_meta WHERE updated_at < ?1 AND document_id NOT IN (SELECT document_id FROM doc_meta ORDER BY updated_at DESC LIMIT 20000)",
+            params![stale_30d],
+        )?;
+        deleted += tx.execute(
+            "DELETE FROM peer_info_cache WHERE updated_at < ?1 AND chat_id NOT IN (SELECT chat_id FROM peer_info_cache ORDER BY updated_at DESC LIMIT 2000)",
+            params![stale_30d],
+        )?;
+        deleted += tx.execute(
+            "DELETE FROM peer_gifts_cache WHERE updated_at < ?1 AND chat_id NOT IN (SELECT chat_id FROM peer_gifts_cache ORDER BY updated_at DESC LIMIT 2000)",
+            params![stale_30d],
+        )?;
+        deleted += tx.execute(
+            "DELETE FROM avatar_cache_state WHERE updated_at < ?1",
+            params![stale_7d],
+        )?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    pub fn wal_checkpoint_truncate(&self) {
+        let _ = self
+            .conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
     }
 
     pub fn upsert_doc_meta(&self, document_id: i64, raw_tl: &[u8], updated_at: i64) -> StorageResult<()> {
@@ -2887,7 +3119,7 @@ impl Vault {
                 }
             } else {
                 let mut stmt = self.conn.prepare_cached(
-                    "SELECT chat_id FROM messages WHERE message_id = ?1 AND media_unread != 0",
+                    "SELECT m.chat_id FROM messages m JOIN chats c ON c.chat_id = m.chat_id WHERE m.message_id = ?1 AND m.media_unread != 0 AND c.chat_type IN ('private', 'group')",
                 )?;
                 let cids: Vec<i64> = stmt
                     .query_map(params![mid], |r| r.get(0))?
@@ -3615,5 +3847,116 @@ mod folder_parity_tests {
         assert!(loaded.is_verified);
         assert!(!loaded.can_send_messages);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_step45_contact_title_protection_and_no_stale_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(dir.path().join("mirage.db"), dir.path().join("media")).unwrap();
+        let contact_chat = ChatRecord {
+            chat_id: 5001,
+            chat_type: ChatType::Private,
+            title: "Любимая".to_string(),
+            username: Some("kate_dev".to_string()),
+            unread_count: 3,
+            last_message_id: Some(105),
+            updated_at: 2000,
+            is_contact: true,
+            read_outbox_max_id: Some(90),
+            ..Default::default()
+        };
+        vault.upsert_chat(&contact_chat).unwrap();
+
+        // Stale non-contact / min update with lower last_message_id and username title must NOT overwrite contact name or rollback last_message_id
+        let stale = ChatRecord {
+            chat_id: 5001,
+            chat_type: ChatType::Private,
+            title: "kate_dev".to_string(),
+            username: Some("kate_dev".to_string()),
+            unread_count: 1,
+            last_message_id: Some(104),
+            updated_at: 1900,
+            is_contact: false,
+            read_outbox_max_id: None,
+            ..Default::default()
+        };
+        vault.upsert_chat(&stale).unwrap();
+
+        let loaded = vault.get_chat(5001).unwrap().unwrap();
+        assert_eq!(loaded.title, "Любимая");
+        assert!(loaded.is_contact);
+        assert_eq!(loaded.last_message_id, Some(105));
+        assert_eq!(loaded.unread_count, 3);
+        assert_eq!(loaded.read_outbox_max_id, Some(90));
+
+        // Channel vs private global mark_messages_contents_read
+        vault
+            .upsert_chat(&ChatRecord {
+                chat_id: -100999,
+                chat_type: ChatType::Channel,
+                title: "News".to_string(),
+                updated_at: 2000,
+                ..Default::default()
+            })
+            .unwrap();
+        for cid in [5001_i64, -100999_i64] {
+            vault
+                .save_message(&MessageRecord {
+                    chat_id: cid,
+                    message_id: 10,
+                    text: "voice".to_string(),
+                    sent_at: 2001,
+                    media_unread: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let affected = vault.mark_messages_contents_read(None, &[10]).unwrap();
+        assert_eq!(affected, vec![(5001, 10)]);
+        assert!(!vault.get_message(5001, 10).unwrap().unwrap().media_unread);
+        assert!(vault.get_message(-100999, 10).unwrap().unwrap().media_unread);
+
+        // Hard delete updates chats.last_message_id and cleans FTS edit rows
+        vault
+            .save_message(&MessageRecord {
+                chat_id: 5001,
+                message_id: 11,
+                text: "second".to_string(),
+                sent_at: 2002,
+                ..Default::default()
+            })
+            .unwrap();
+        vault.hard_delete_messages(5001, &[11]).unwrap();
+        assert_eq!(vault.get_chat(5001).unwrap().unwrap().last_message_id, Some(10));
+
+        // FTS5 underscores query must not error
+        assert!(vault.search_messages("___", None, true, 10).unwrap().is_empty());
+
+        // Long filename capped
+        let long_name = format!("{}.pdf", "a".repeat(300));
+        assert!(Vault::sanitize_media_filename(Some(&long_name)).chars().count() <= 80);
+
+        // Batch doc_meta + prune
+        assert_eq!(
+            vault
+                .upsert_doc_meta_batch(&[(1, vec![1, 2], 100), (2, vec![3, 4], 200)])
+                .unwrap(),
+            2
+        );
+        assert_eq!(vault.get_doc_meta(1).unwrap(), Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn test_step45_corrupt_db_quarantine_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mirage.db");
+        std::fs::write(&db_path, b"NOT_A_VALID_SQLITE_DATABASE_HEADER_12345").unwrap();
+        let vault = Vault::open(&db_path, dir.path().join("media")).expect("auto-recover corrupt db");
+        assert!(vault.list_chats(10).unwrap().is_empty());
+        let has_corrupt = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(has_corrupt);
     }
 }

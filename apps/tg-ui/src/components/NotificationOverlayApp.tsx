@@ -39,8 +39,11 @@ export const NotificationOverlayApp: React.FC = () => {
     const syncColorScheme = () => {
       let scheme: 'light' | 'dark' = 'dark';
       try {
+        const storedScheme = localStorage.getItem('mirage_color_scheme');
         const storedMode = localStorage.getItem('mirage_theme_mode');
-        if (storedMode === 'day') {
+        if (storedScheme === 'light' || storedScheme === 'dark') {
+          scheme = storedScheme;
+        } else if (storedMode === 'day') {
           scheme = 'light';
         } else if (storedMode) {
           scheme = 'dark';
@@ -80,6 +83,8 @@ export const NotificationOverlayApp: React.FC = () => {
               return Object.keys(next).length === Object.keys(prev).length ? prev : next;
             });
             if (payload.length === 0) {
+              hoveredRef.current = false;
+              pauseStartedAtRef.current = null;
               void invoke('hide_desktop_notification_window').catch(() => {});
             }
           }

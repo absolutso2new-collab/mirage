@@ -82,12 +82,12 @@ export const MediaSendModal: React.FC<MediaSendModalProps> = ({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        onCancel();
+        if (!isSending) onCancel();
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [files.length, onCancel]);
+  }, [files.length, isSending, onCancel]);
 
   if (files.length === 0) return null;
 
@@ -96,7 +96,7 @@ export const MediaSendModal: React.FC<MediaSendModalProps> = ({
   const docItems = previews.filter((p) => p.url === null);
 
   return (
-    <div className="ios-modal-backdrop" onClick={onCancel}>
+    <div className="ios-modal-backdrop" onClick={() => { if (!isSending) onCancel(); }}>
       <div
         className="ios-modal-card"
         role="dialog"
@@ -135,6 +135,7 @@ export const MediaSendModal: React.FC<MediaSendModalProps> = ({
               type="button"
               className="ios-btn-ghost"
               style={{ height: 30, padding: '0 10px', fontSize: 12 }}
+              disabled={isSending}
               onClick={() => addInputRef.current?.click()}
             >
               <IconPlus size={14} />
@@ -143,7 +144,8 @@ export const MediaSendModal: React.FC<MediaSendModalProps> = ({
             <button
               type="button"
               className="ios-composer-action"
-              onClick={onCancel}
+              disabled={isSending}
+              onClick={() => { if (!isSending) onCancel(); }}
               aria-label="Закрыть"
             >
               <IconClose size={16} />
@@ -244,6 +246,7 @@ export const MediaSendModal: React.FC<MediaSendModalProps> = ({
           value={caption}
           onChange={(e) => onCaptionChange(e.target.value)}
           onKeyDown={(e) => {
+            if (isSending) return;
             if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
               e.preventDefault();
               onSend();

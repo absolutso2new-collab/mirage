@@ -697,7 +697,6 @@ export function buildIceServersFromTelegram(connections: CallConnectionInfo[]): 
       });
     }
   }
-  servers.push({ urls: 'stun:stun.l.google.com:19302' });
   return servers;
 }
 

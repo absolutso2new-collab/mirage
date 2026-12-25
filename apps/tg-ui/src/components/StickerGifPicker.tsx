@@ -19,6 +19,8 @@ interface StickerGifPickerProps {
   client: MirageApiClient | null;
   telegramConnected?: boolean;
   localPremiumEnabled: boolean;
+  isSelfPremium?: boolean;
+  onRequirePremium?: (featureLabel?: string) => void;
   powerSaving: boolean;
 }
 
@@ -338,6 +340,7 @@ interface PickerMediaCellProps {
   className: string;
   telegramConnected: boolean;
   retryTick: number;
+  lockedPremium?: boolean;
   onSelect: (item: StickerItem) => void;
 }
 
@@ -398,6 +401,7 @@ const PickerMediaCell = React.memo<PickerMediaCellProps>(
     className,
     telegramConnected,
     retryTick,
+    lockedPremium = false,
     onSelect,
   }) => {
     const [hovered, setHovered] = useState(false);
@@ -460,8 +464,28 @@ const PickerMediaCell = React.memo<PickerMediaCellProps>(
           }
           setHovered(false);
         }}
-        title={`${item.emoji} · ${packTitle}`}
+        title={lockedPremium ? `${item.emoji} · ${packTitle} (Telegram Premium)` : `${item.emoji} · ${packTitle}`}
       >
+        {lockedPremium && (
+          <span
+            aria-hidden="true"
+            style={{
+              position: 'absolute',
+              right: 2,
+              bottom: 2,
+              fontSize: 10,
+              lineHeight: 1,
+              background: 'rgba(0,0,0,0.65)',
+              color: '#ffd166',
+              borderRadius: 6,
+              padding: '1px 3px',
+              pointerEvents: 'none',
+              zIndex: 2,
+            }}
+          >
+            🔒
+          </span>
+        )}
         {!useAnimated && staticSrc ? (
           <CachedImg
             src={staticSrc}
@@ -505,6 +529,7 @@ interface PickerGifCellProps {
 
 const PickerGifCell = React.memo<PickerGifCellProps>(({ gif, client, onSelect }) => {
   const [hovered, setHovered] = useState(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const docRef = String(gif.document_id_str || gif.document_id);
   const videoSrc =
     gif.preview_url && client
@@ -514,6 +539,22 @@ const PickerGifCell = React.memo<PickerGifCellProps>(({ gif, client, onSelect })
         : null;
   const posterPath = client ? client.getDocumentThumbUrl(docRef) : null;
   const posterStreamUrl = client && posterPath ? client.resolveAudioUrl(posterPath) : undefined;
+
+  useEffect(() => {
+    const v = videoRef.current;
+    return () => {
+      if (v) {
+        try {
+          v.pause();
+          v.removeAttribute('src');
+          v.load();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [hovered, videoSrc]);
+
   return (
     <VirtualPickerCell
       placeholderHeight={92}
@@ -525,27 +566,20 @@ const PickerGifCell = React.memo<PickerGifCellProps>(({ gif, client, onSelect })
     >
       {hovered && videoSrc ? (
         <video
+          ref={videoRef}
           src={videoSrc}
           poster={posterStreamUrl}
           autoPlay
           loop
           muted
           playsInline
-          preload="auto"
+          preload="metadata"
           style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
         />
       ) : posterPath ? (
         <CachedImg
           src={posterPath}
           alt={gif.title || 'GIF'}
-          style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
-        />
-      ) : videoSrc ? (
-        <video
-          src={videoSrc}
-          muted
-          playsInline
-          preload="metadata"
           style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
         />
       ) : (
@@ -584,7 +618,8 @@ const StickerGifPickerInner: React.FC<StickerGifPickerProps> = ({
   onSelectGif,
   client,
   telegramConnected = false,
-  localPremiumEnabled,
+  isSelfPremium = false,
+  onRequirePremium,
 }) => {
   const [tab, setTab] = useState<'emojis' | 'stickers' | 'gifs'>('emojis');
   const [catalog, setCatalog] = useState<StickerCatalogResponse | null>(null);
@@ -667,23 +702,29 @@ const StickerGifPickerInner: React.FC<StickerGifPickerProps> = ({
     void fetchCatalog(false);
   }, [client, fetchCatalog]);
 
-  // Automatically pull real MTProto stickers/custom emojis/GIFs as soon as Telegram session connects!
+  // Automatically pull real MTProto stickers/custom emojis/GIFs once when Telegram session connects
+  const syncedOnConnectRef = useRef(false);
   useEffect(() => {
     if (!client || !telegramConnected) return;
     const isEmpty =
       !catalog ||
-      (catalog.stickers.length === 0 && catalog.custom_emojis.length === 0);
-    if (isEmpty || Date.now() - lastRefreshAtRef.current > 120_000) {
+      (catalog.stickers.length === 0 &&
+        catalog.custom_emojis.length === 0 &&
+        catalog.gifs.length === 0);
+    if (isEmpty && !syncedOnConnectRef.current) {
+      syncedOnConnectRef.current = true;
       void fetchCatalog(true);
     }
   }, [client, telegramConnected, catalog, fetchCatalog]);
 
-  // Also refresh on open if catalog was still warming up
+  // Also refresh on open if catalog was still completely empty
   useEffect(() => {
     if (!isOpen || !client) return;
     const isEmpty =
       !catalog ||
-      (catalog.stickers.length === 0 && catalog.custom_emojis.length === 0);
+      (catalog.stickers.length === 0 &&
+        catalog.custom_emojis.length === 0 &&
+        catalog.gifs.length === 0);
     if (isEmpty) {
       void fetchCatalog(Boolean(telegramConnected));
     }
@@ -803,15 +844,28 @@ const StickerGifPickerInner: React.FC<StickerGifPickerProps> = ({
     return searchedGifs ?? [];
   }, [catalog?.gifs, query, searchedGifs]);
 
+  const effectiveIsPremium = Boolean(isSelfPremium);
+
   const handleCustomEmojiClick = useCallback(
     (item: StickerItem) => {
-      if (localPremiumEnabled || catalog?.effective_premium) {
-        onSelectEmoji(`[${item.emoji}](tg://emoji?id=${item.document_id_str || item.document_id})`);
-      } else {
-        onSelectEmoji(item.emoji);
+      if (item.is_premium && !effectiveIsPremium) {
+        onRequirePremium?.('Премиум-эмодзи доступны только с Telegram Premium');
+        return;
       }
+      onSelectEmoji(`[${item.emoji}](tg://emoji?id=${item.document_id_str || item.document_id})`);
     },
-    [localPremiumEnabled, catalog?.effective_premium, onSelectEmoji]
+    [effectiveIsPremium, onRequirePremium, onSelectEmoji]
+  );
+
+  const handleStickerClick = useCallback(
+    (item: StickerItem) => {
+      if (item.is_premium && !effectiveIsPremium) {
+        onRequirePremium?.('Премиум-стикеры с эффектами доступны только с Telegram Premium');
+        return;
+      }
+      onSelectSticker(item);
+    },
+    [effectiveIsPremium, onRequirePremium, onSelectSticker]
   );
 
   if (!isOpen) return null;
@@ -973,6 +1027,7 @@ const StickerGifPickerInner: React.FC<StickerGifPickerProps> = ({
                             className="ios-emoji-cell"
                             telegramConnected={telegramConnected}
                             retryTick={mediaRetryTick}
+                            lockedPremium={Boolean(ce.is_premium && !effectiveIsPremium)}
                             onSelect={handleCustomEmojiClick}
                           />
                         );
@@ -984,7 +1039,11 @@ const StickerGifPickerInner: React.FC<StickerGifPickerProps> = ({
               {/* 3. Standard Apple iOS Emoji Categories */}
               {!query.trim() &&
                 EMOJI_CATEGORIES.map((cat) => (
-                  <div key={cat.id} data-picker-sec={`cat_${cat.id}`}>
+                  <div
+                    key={cat.id}
+                    data-picker-sec={`cat_${cat.id}`}
+                    style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 240px' }}
+                  >
                     <div className="td-picker-pack-title">{cat.title}</div>
                     <div className="td-emoji-grid td-emoji-grid-7">
                       {cat.items.map((em, i) => (
@@ -1047,7 +1106,8 @@ const StickerGifPickerInner: React.FC<StickerGifPickerProps> = ({
                             className="ios-sticker-cell"
                             telegramConnected={telegramConnected}
                             retryTick={mediaRetryTick}
-                            onSelect={onSelectSticker}
+                            lockedPremium={Boolean(st.is_premium && !effectiveIsPremium)}
+                            onSelect={handleStickerClick}
                           />
                         );
                       })

@@ -207,7 +207,7 @@ async function sniffAssetFromBytesAsync(
   return sniffAssetFromBytes(bytes, formatHint, headerMime);
 }
 
-const MAX_CONCURRENT_SNAPSHOTS = 1;
+const MAX_CONCURRENT_SNAPSHOTS = 4;
 
 function cloneLottieData(data: unknown): unknown {
   if (!data || typeof data !== 'object') return data;
@@ -430,7 +430,7 @@ function sniffAssetFromBytes(bytes: Uint8Array, formatHint: string, headerMime: 
   return { kind: 'blob', mime: headerMime && headerMime !== 'application/octet-stream' ? headerMime : 'image/webp', bytes };
 }
 
-const MAX_CONCURRENT_LOADS = 4;
+const MAX_CONCURRENT_LOADS = 14;
 let activeStickerLoads = 0;
 const stickerLoadWaiters: Array<() => void> = [];
 
@@ -790,7 +790,6 @@ const StickerPlayerInner: React.FC<StickerPlayerProps> = ({
       setStatus('lottie');
     } else {
       const ac = new AbortController();
-      let promotedBlobUrl: string | null = null;
       void fetchWithRetry(primary, ac.signal)
         .then((asset) => {
           if (ac.signal.aborted) return;
@@ -805,19 +804,19 @@ const StickerPlayerInner: React.FC<StickerPlayerProps> = ({
               asset.bytes.byteOffset + asset.bytes.byteLength
             ) as ArrayBuffer;
             const url = URL.createObjectURL(new Blob([blobPart], { type: asset.mime }));
-            promotedBlobUrl = url;
             setLottieData(null);
-            setBlobUrl(url);
+            setBlobUrl((prev) => {
+              if (prev && prev.startsWith('blob:') && prev !== url) {
+                window.setTimeout(() => URL.revokeObjectURL(prev), 500);
+              }
+              return url;
+            });
             setStatus('video');
           }
         })
         .catch(() => {});
       return () => {
         ac.abort();
-        if (promotedBlobUrl) {
-          URL.revokeObjectURL(promotedBlobUrl);
-          promotedBlobUrl = null;
-        }
       };
     }
   }, [hoverPlay, effectiveHovered, status, src, fallbackSrc]);
@@ -987,21 +986,54 @@ const StickerPlayerInner: React.FC<StickerPlayerProps> = ({
   }, [status, lottieData, playMode, hoverPlay]);
 
   useEffect(() => {
-    const anim = animRef.current;
-    if (!hoverPlay || status !== 'lottie') return;
-    if (effectiveHovered && isWindowActive()) {
-      anim?.goToAndPlay(0, true);
-      return;
-    }
-    anim?.goToAndStop(0, true);
-    // Degrade back to lightweight static WebP thumbnail shortly after mouseleave
-    const t = window.setTimeout(() => {
-      if (!effectiveHoveredRef.current) {
-        degradeToStaticImageRef.current();
+    if (!hoverPlay) return;
+    if (status === 'lottie') {
+      const anim = animRef.current;
+      if (effectiveHovered && isWindowActive()) {
+        anim?.goToAndPlay(0, true);
+        return;
       }
-    }, 350);
-    return () => window.clearTimeout(t);
+      anim?.goToAndStop(0, true);
+      const t = window.setTimeout(() => {
+        if (!effectiveHoveredRef.current) {
+          degradeToStaticImageRef.current();
+        }
+      }, 350);
+      return () => window.clearTimeout(t);
+    }
+    if (status === 'video') {
+      const vid = videoRef.current;
+      if (effectiveHovered && isWindowActive()) {
+        if (vid) {
+          vid.loop = true;
+          void vid.play().catch(() => {});
+        }
+        return;
+      }
+      if (vid) {
+        try {
+          vid.pause();
+        } catch {
+          // ignore
+        }
+      }
+      const t = window.setTimeout(() => {
+        if (!effectiveHoveredRef.current) {
+          degradeToStaticImageRef.current();
+        }
+      }, 350);
+      return () => window.clearTimeout(t);
+    }
   }, [effectiveHovered, hoverPlay, status]);
+
+  useEffect(() => {
+    const url = blobUrl;
+    return () => {
+      if (url && url.startsWith('blob:')) {
+        window.setTimeout(() => URL.revokeObjectURL(url), 500);
+      }
+    };
+  }, [blobUrl]);
 
   useEffect(() => {
     if (status !== 'video' || !blobUrl) return;

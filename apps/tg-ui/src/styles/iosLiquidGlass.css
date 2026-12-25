@@ -3754,18 +3754,18 @@
   }
   .ios-btn-danger:hover { background: rgba(255, 69, 58, 0.24); }
 
-  /* ---------------- Liquid Glass Controls ---------------- */
+  /* ---------------- Compact Desktop Controls ---------------- */
   .lg-switch {
     position: relative;
-    width: 42px;
-    height: 24px;
+    width: 36px;
+    height: 20px;
     border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.14);
     background: rgba(120, 120, 128, 0.38);
     padding: 0;
     cursor: pointer;
     flex-shrink: 0;
-    transition: background-color 0.2s ease, border-color 0.2s ease;
+    transition: background-color 0.18s ease, border-color 0.18s ease;
   }
   .lg-switch.checked {
     background: var(--tg-accent);
@@ -3775,48 +3775,48 @@
     position: absolute;
     top: 2px;
     left: 2px;
-    width: 18px;
-    height: 18px;
+    width: 14px;
+    height: 14px;
     border-radius: 50%;
     background: #ffffff;
-    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.38);
-    transition: transform 0.22s var(--spring);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.36);
+    transition: transform 0.18s ease;
   }
   .lg-switch.checked .lg-switch-thumb {
-    transform: translateX(18px);
+    transform: translateX(16px);
   }
 
   .lg-slider-wrap {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 4px;
     width: 100%;
   }
   .lg-slider-labels {
     display: flex;
     justify-content: space-between;
-    font-size: 11.5px;
+    font-size: 11px;
     color: var(--text-secondary);
   }
   .lg-slider {
     -webkit-appearance: none;
     appearance: none;
     width: 100%;
-    height: 6px;
+    height: 4px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.16);
     outline: none;
     cursor: pointer;
   }
   .lg-slider::-webkit-slider-thumb {
     -webkit-appearance: none;
     appearance: none;
-    width: 20px;
-    height: 20px;
+    width: 14px;
+    height: 14px;
     border-radius: 50%;
     background: #ffffff;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
-    border: 1px solid rgba(255, 255, 255, 0.4);
+    box-shadow: 0 1px 5px rgba(0, 0, 0, 0.48);
+    border: 1px solid rgba(255, 255, 255, 0.45);
   }
 
   /* ---------------- Aura Hero ---------------- */
@@ -6188,32 +6188,6 @@
       color-mix(in oklab, var(--tg-accent) 22%, var(--bg-elevated)) 0%,
       var(--bg-elevated) 100%
     );
-  }
-
-  /* 2. Real-time Liquid Glass translucency & glass sheen (uses color-mix in oklab) */
-  [data-glass="on"] .ios-titlebar,
-  [data-glass="on"] .td-folder-rail,
-  [data-glass="on"] .td-dialog-pane,
-  [data-glass="on"] .ios-chat-header,
-  [data-glass="on"] .ios-pinned-bar,
-  [data-glass="on"] .ios-composer-bar,
-  [data-glass="on"] .td-profile-column {
-    background: color-mix(in oklab, var(--bg-chrome) calc(var(--glass-opacity, 0.92) * 100%), var(--tg-accent-soft));
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, calc((1 - var(--glass-opacity, 0.92)) * 0.28));
-  }
-  [data-glass="on"] .ios-bubble.incoming {
-    background: color-mix(in oklab, var(--bubble-in-bg) calc(var(--glass-opacity, 0.92) * 100%), transparent);
-  }
-  [data-glass="on"] .ios-bubble.outgoing {
-    background: color-mix(in oklab, var(--bubble-out-bg) calc(var(--glass-opacity, 0.92) * 100%), transparent);
-  }
-  [data-glass="on"] .ios-modal-card,
-  [data-glass="on"] .td-profile-modal,
-  [data-glass="on"] .ios-picker-popover {
-    background: color-mix(in oklab, var(--bg-elevated) calc(var(--glass-opacity, 0.92) * 100%), var(--bg-oled));
-    box-shadow:
-      0 20px 52px rgba(0, 0, 0, 0.65),
-      inset 0 1px 0 rgba(255, 255, 255, 0.12);
   }
 
   /* Avatar radius slider reactivity */
@@ -8997,43 +8971,49 @@
   .stg-root {
     display: flex;
     flex-direction: column;
-    gap: 20px;
-    padding-bottom: 48px;
+    gap: 12px;
+    padding-bottom: 24px;
   }
   .stg-stack {
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 10px;
   }
   .stg-stack-sm {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 8px;
   }
   .stg-stack-xs {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 6px;
+  }
+  .stg-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 16px;
   }
 
   .stg-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
+    gap: 12px;
     flex-wrap: wrap;
-    padding-bottom: 4px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--hairline);
   }
   .stg-header-left {
     display: flex;
     align-items: center;
-    gap: 14px;
+    gap: 10px;
     min-width: 0;
   }
   .stg-header-badge {
-    width: 42px;
-    height: 42px;
-    border-radius: 12px;
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -9044,16 +9024,16 @@
   }
   .stg-title {
     margin: 0;
-    font-size: 20px;
+    font-size: 16.5px;
     font-weight: 600;
     letter-spacing: -0.015em;
     color: var(--text-primary);
   }
   .stg-subtitle {
-    margin: 3px 0 0;
-    font-size: 12.5px;
+    margin: 1px 0 0;
+    font-size: 11.5px;
     color: var(--text-secondary);
-    line-height: 1.35;
+    line-height: 1.3;
   }
   .stg-header-actions {
     display: flex;
@@ -9062,9 +9042,9 @@
     flex-shrink: 0;
   }
   .stg-save-pill {
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 500;
-    padding: 4px 10px;
+    padding: 3px 9px;
     border-radius: 999px;
     background: rgba(255, 255, 255, 0.05);
     color: var(--text-tertiary);
@@ -9079,54 +9059,54 @@
     border-color: rgba(255, 159, 10, 0.35);
   }
   .stg-compact-btn {
-    height: 32px;
-    padding: 0 12px;
-    font-size: 12.5px;
-    border-radius: 9px;
+    height: 30px;
+    padding: 0 11px;
+    font-size: 12px;
+    border-radius: 8px;
   }
   .stg-xs-btn {
-    height: 26px;
-    padding: 0 10px;
-    font-size: 11.5px;
+    height: 24px;
+    padding: 0 9px;
+    font-size: 11px;
   }
 
   .stg-card {
     background: var(--bg-elevated);
     border: 1px solid var(--hairline);
-    border-radius: 14px;
+    border-radius: 11px;
     overflow: hidden;
   }
   .stg-card-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 15px 18px 11px;
+    gap: 10px;
+    padding: 10px 14px;
     border-bottom: 1px solid var(--hairline);
   }
   .stg-card-title {
     margin: 0;
-    font-size: 14.5px;
+    font-size: 13.5px;
     font-weight: 600;
     color: var(--text-primary);
   }
   .stg-card-desc {
-    margin: 3px 0 0;
-    font-size: 12px;
+    margin: 1px 0 0;
+    font-size: 11.5px;
     color: var(--text-secondary);
-    line-height: 1.35;
+    line-height: 1.3;
   }
   .stg-card-body {
-    padding: 15px 18px;
+    padding: 11px 14px;
   }
 
   .stg-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 14px;
-    padding: 12px 18px;
-    min-height: 48px;
+    gap: 10px;
+    padding: 8px 14px;
+    min-height: 38px;
     position: relative;
   }
   .stg-card > .stg-row + .stg-row,
@@ -9136,7 +9116,7 @@
   .stg-row.stg-row-col {
     flex-direction: column;
     align-items: stretch;
-    gap: 10px;
+    gap: 7px;
   }
   .stg-row.is-editing {
     background: var(--tg-accent-soft);
@@ -9149,6 +9129,31 @@
     text-align: left;
     cursor: pointer;
     transition: background-color 0.14s ease;
+  }
+
+  /* Perf & visual polish: paint isolation + Day focus + ellipsis + meta-spacer sync */
+  .ios-emoji-cell,
+  .ios-gif-tile,
+  .td-chat-row {
+    contain: layout style paint;
+  }
+  .ios-chat-header-title > span:first-child {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .msg-meta-spacer {
+    font-size: 11.5px;
+    gap: 3px;
+    font-variant-numeric: tabular-nums;
+  }
+  [data-color-scheme="light"] .ios-input:focus {
+    background: #ffffff;
+    border-color: var(--tg-accent);
+  }
+  .td-color-apply-btn {
+    color: var(--tg-accent-fg, #ffffff);
   }
   .stg-row-btn:hover {
     background: var(--bg-hover);

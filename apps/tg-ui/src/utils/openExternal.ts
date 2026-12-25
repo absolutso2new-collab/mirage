@@ -61,8 +61,14 @@ export async function downloadMediaFileSafe(rawUrl: string, fileName?: string): 
           ? rawUrl
           : `${baseUrl}${rawUrl}`;
       const headers: Record<string, string> = {};
-      if (token && !fullUrl.startsWith('blob:')) {
-        headers['X-Mirage-Token'] = token;
+      if (token && baseUrl && !fullUrl.startsWith('blob:')) {
+        try {
+          if (new URL(fullUrl).origin === new URL(baseUrl).origin) {
+            headers['X-Mirage-Token'] = token;
+          }
+        } catch {
+          // ignore
+        }
       }
       const res = await fetch(fullUrl, { headers });
       if (!res.ok) return false;

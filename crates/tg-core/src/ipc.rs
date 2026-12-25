@@ -154,6 +154,9 @@ pub enum DaemonPushEvent {
         #[serde(default)]
         message_ids: Vec<i64>,
     },
+    ResyncRequired {
+        lagged: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,10 +228,42 @@ pub struct SendCallSignalingRequest {
     pub data_base64: String,
 }
 
+fn deserialize_opt_vec_i64_or_string<'de, D>(deserializer: D) -> Result<Option<Vec<i64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum I64OrStr {
+        Num(i64),
+        Str(String),
+    }
+    let opt = Option::<Vec<I64OrStr>>::deserialize(deserializer)?;
+    let Some(vals) = opt else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(vals.len());
+    for v in vals {
+        match v {
+            I64OrStr::Num(n) => out.push(n),
+            I64OrStr::Str(s) => {
+                let id = s
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| serde::de::Error::custom("invalid custom_emoji_id string"))?;
+                out.push(id);
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendMessageRequest {
     pub text: String,
     pub reply_to_msg_id: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_opt_vec_i64_or_string")]
     pub custom_emoji_ids: Option<Vec<i64>>,
     #[serde(default, deserialize_with = "deserialize_opt_i64_or_string")]
     pub sticker_document_id: Option<i64>,
